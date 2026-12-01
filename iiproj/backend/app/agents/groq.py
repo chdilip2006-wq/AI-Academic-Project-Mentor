@@ -2,7 +2,6 @@ import json
 import logging
 import threading
 import time
-from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from flask import current_app
@@ -12,9 +11,9 @@ from ..services.store import now
 logger = logging.getLogger(__name__)
 
 AGENT_PROMPTS = [
-    ("feasibility", "You are an academic project feasibility analyst. Assess the submitted idea's problem, technical feasibility, complexity, resources, likely time requirements, difficulty, and challenges. Use the student's self-reported skills and any skill assessment signals to calibrate the plan, but treat a short multiple-choice assessment as an imperfect signal rather than proof of ability. Return JSON with keys problemStatement, technicalFeasibility, complexity, requiredResources (array), timeEstimateWeeks (integer), expectedDifficulty, challenges (array), assumptions (array). Be honest about uncertainty and keep the estimate realistic for a student project."),
+    ("feasibility", "You are an academic project feasibility analyst. Assess the submitted idea's problem, technical feasibility, complexity, resources, likely time requirements, difficulty, and challenges. Return JSON with keys problemStatement, technicalFeasibility, complexity, requiredResources (array), timeEstimateWeeks (integer), expectedDifficulty, challenges (array), assumptions (array). Be honest about uncertainty and keep the estimate realistic for a student project."),
     ("scope", "You are an academic project scope analyst. Use the idea and feasibility context. Return JSON with keys title, problemStatement, objectives (array), functionalRequirements (array), nonFunctionalRequirements (array), coreFeatures (array), boundaries (array), expectedOutcomes (array). Keep scope achievable."),
-    ("technology", "You are a technology advisor. Use profile, idea, feasibility and scope context. Recommend technologies specifically suited to this project and student's experience, not a generic default stack. Treat multiple-choice skill assessment signals as imperfect evidence, not certification, and use them to tailor learning support and stack complexity. Return one JSON object with keys frontend, backend, database, aiMl, developmentTools, recommendations. IMPORTANT: frontend, backend, database, aiMl, and developmentTools must each be arrays of objects. Every item must have exactly a string name and a string reasoning, for example: \"frontend\":[{\"name\":\"React\",\"reasoning\":\"Fits the interactive interface requirements.\"}]. Never return a category as a string or as a single object. Use an empty array only when no recommendation applies. The recommendations key must also be an array of {name, reasoning} objects."),
+    ("technology", "You are a technology advisor. Use profile, idea, feasibility and scope context. Recommend technologies specifically suited to this project and student's experience, not a generic default stack. Return one JSON object with keys frontend, backend, database, aiMl, developmentTools, recommendations. IMPORTANT: frontend, backend, database, aiMl, and developmentTools must each be arrays of objects. Every item must have exactly a string name and a string reasoning, for example: \"frontend\":[{\"name\":\"React\",\"reasoning\":\"Fits the interactive interface requirements.\"}]. Never return a category as a string or as a single object. Use an empty array only when no recommendation applies. The recommendations key must also be an array of {name, reasoning} objects."),
     ("milestones", "You are an academic project planner. Return JSON with keys estimatedWeeks (integer), milestones (array). Each milestone has week (integer), title (string), tasks (array of strings), deliverables (array of strings), dependencies (array of strings naming earlier milestone titles), completionCriteria (array of measurable strings), estimatedHours (integer). Every array must contain plain strings only; use [] when there are no dependencies. Do not return dependency objects, nulls, or a single string in place of an array. Provide a realistic week-wise plan."),
     ("risks", "You are a project risk analyst. Return JSON with keys risks (array). Each risk has category, description, severity (Low/Medium/High), probability (Low/Medium/High), mitigation. Include technical, time, resource and integration risks."),
 ]
@@ -243,40 +242,34 @@ def _string(value):
 
 
 def _normalize_technology_output(result):
-    """Coerce common scalar, alias, and singleton shapes into the recommendation schema."""
+    """Coerce common singleton/scalar category shapes into the documented list schema."""
     if not isinstance(result, dict):
         return result
     categories = ("frontend", "backend", "database", "aiMl", "developmentTools", "recommendations")
     for category in categories:
         if category not in result:
             continue
-        raw = result[category]
-        if raw is None:
+        value = result.get(category)
+        if value is None:
             result[category] = []
-            continue
-        values = raw if isinstance(raw, list) else [raw]
-        normalized = []
-        for item in values:
-            if isinstance(item, str):
-                name, reasoning = item.strip(), "Selected to fit the project requirements."
-            elif isinstance(item, dict):
-                name = next((item[key].strip() for key in ("name", "technology", "tool", "framework", "language", "platform") if _string(item.get(key))), "")
-                reasoning = next((item[key].strip() for key in ("reasoning", "reason", "rationale", "why", "description", "justification") if _string(item.get(key))), "Selected to fit the project requirements.")
-                if not name:
-                    scalar_items = [(str(key), value) for key, value in item.items() if isinstance(value, str) and _string(value)]
-                    if scalar_items:
-                        name, reasoning = scalar_items[0][0], scalar_items[0][1]
-                    else:
-                        nested_name = next((str(key) for key, value in item.items() if isinstance(value, dict)), "")
-                        nested = item.get(nested_name) if nested_name else None
-                        name = nested_name
-                        if isinstance(nested, dict):
-                            reasoning = next((nested[key].strip() for key in ("reasoning", "reason", "rationale", "why", "description") if _string(nested.get(key))), reasoning)
+        elif isinstance(value, str):
+            result[category] = [{"name": value.strip(), "reasoning": "Selected to fit the project requirements."}] if value.strip() else []
+        elif isinstance(value, dict):
+            if _string(value.get("name")):
+                value.setdefault("reasoning", "Selected to fit the project requirements.")
+                result[category] = [value]
             else:
-                name, reasoning = "", ""
-            if _string(name):
-                normalized.append({"name": name, "reasoning": reasoning if _string(reasoning) else "Selected to fit the project requirements."})
-        result[category] = normalized
+                result[category] = [
+                    {"name": str(name), "reasoning": str(reason)}
+                    for name, reason in value.items()
+                    if _string(str(name)) and _string(str(reason))
+                ]
+        elif isinstance(value, list):
+            result[category] = [
+                {"name": item.strip(), "reasoning": "Selected to fit the project requirements."}
+                if isinstance(item, str) else item
+                for item in value
+            ]
     return result
 
 
@@ -393,7 +386,7 @@ def validate_agent_output(agent, result):
 
 def _profile_context(profile):
     profile = profile or {}
-    return {key: profile[key] for key in ("department", "year", "skills", "programmingLanguages", "interests", "previousProjectExperience", "skillAssessment") if profile.get(key)}
+    return {key: profile[key] for key in ("department", "year", "skills", "programmingLanguages", "interests", "previousProjectExperience") if profile.get(key)}
 
 
 def _technology_summary(technology):
@@ -421,7 +414,7 @@ def _input_for_agent(name, project, profile, results):
     return {**base, "feasibilitySummary": {key: feasibility[key] for key in ("timeEstimateWeeks", "complexity", "challenges")}, "scopeSummary": {key: scope[key] for key in ("title", "coreFeatures", "boundaries")}, "technologySummary": _technology_summary(technology), "milestoneSummary": _milestone_summary(milestones)}
 
 
-def latest_for_agent(records: list[dict[str, Any]], agent: str) -> dict[str, Any] | None:
+def latest_for_agent(records, agent):
     items = [record for record in records if record.get("agent") == agent]
     if not items:
         return None
@@ -442,7 +435,7 @@ def run_planning(project_id, run_id, project, profile, start_index=0):
     results = {}
     for index, (name, prompt) in enumerate(AGENT_PROMPTS):
         if index < start_index:
-            prior = latest_for_agent(records, name)
+            prior = _latest_for_agent(records, name)
             if not prior or prior.get("status") != "completed" or not isinstance(prior.get("result"), dict):
                 raise AgentRunError(name, f"Completed {name} result is missing; restart planning from this agent.")
             results[name] = validate_agent_output(name, prior["result"])
