@@ -26,7 +26,7 @@ def generate_document(project_id):
         return jsonify({"error": "Choose a supported document type."}), 400
     updates = list(db.collection("progressUpdates").where("projectId", "==", project_id).stream()) if doc_type == "progress-report" else []
     try:
-        result = generate_json("You are an academic writing assistant. Draft the requested academic project document using only supplied facts. Never invent findings, experimental data, citations or references. Mark missing facts as [To be completed by student]. Return JSON with key title and content (plain text or Markdown).", {"documentType": doc_type, "project": project, "progressUpdates": [u.to_dict() for u in updates]})
+        result = generate_json("You are an academic writing assistant. Draft the requested academic project document using only supplied facts. Never invent findings, experimental data, citations or references. Mark missing facts as [To be completed by student]. Return JSON with key title and content (plain text or Markdown).", {"documentType": doc_type, "project": project, "progressUpdates": [u.to_dict() for u in updates]}, usage_context={"projectId": project_id, "ownerId": project.get("ownerId"), "agent": "document_generator"})
     except Exception as error:
         return jsonify({"error": friendly_failure(error, "document generator")}), 503
     if not isinstance(result, dict):

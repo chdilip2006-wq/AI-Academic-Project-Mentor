@@ -39,7 +39,7 @@ def initialize_mongodb(config):
         "projects": [("studentId", 1), ("ownerId", 1), ("facultyId", 1)], "milestones": [("projectId", 1)],
         "progressUpdates": [("projectId", 1)], "mentorChats": [("projectId", 1)],
         "generatedDocuments": [("projectId", 1)], "facultyAssignments": [("studentId", 1), ("facultyId", 1)],
-        "agentResults": [("projectId", 1)], "studentProfiles": [("uid", 1)],
+        "agentResults": [("projectId", 1)], "aiUsage": [("projectId", 1)], "studentProfiles": [("uid", 1)],
         "riskAssessments": [("projectId", 1)], "planSuggestions": [("projectId", 1)],
         "blueprintHistory": [("projectId", 1)],
         "facultyAccessRequests": [("userId", 1), ("status", 1)],

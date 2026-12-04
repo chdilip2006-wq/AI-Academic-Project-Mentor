@@ -49,19 +49,23 @@ def _finish_plan(ref, project_id, project, results, blueprint):
     for index, milestone in enumerate(blueprint.get("planning", {}).get("milestones", [])):
         db.collection("milestones").document().set({**milestone, "projectId": project_id, "ownerId": project["ownerId"], "status": "Not Started", "progress": 0, "order": index + 1, "createdAt": generated_at, "updatedAt": generated_at})
     ref.update({"blueprint": blueprint, "planningStatus": "completed", "failedAgent": None, "planningError": None, "status": "planned", "updatedAt": generated_at})
+    current_app.logger.info("Blueprint saved project_id=%s milestone_count=%s.", project_id, len(blueprint.get("planning", {}).get("milestones", [])))
     return jsonify({"blueprint": blueprint, "agentResults": results})
 
 
 def _run_and_respond(ref, project_id, project, profile, run_id, start_index):
     ref.update({"planningStatus": "generating", "planningError": None, "updatedAt": now()})
+    current_app.logger.info("Blueprint generation request accepted project_id=%s run_id=%s starting_at_agent=%s.", project_id, run_id, start_index + 1)
     try:
         results, blueprint = run_planning(project_id, run_id, project, profile, start_index)
         return _finish_plan(ref, project_id, project, results, blueprint)
     except AgentRunError as error:
+        current_app.logger.warning("Blueprint generation paused project_id=%s failed_agent=%s reason=%s.", project_id, error.agent, error)
         ref.update({"planningStatus": "partial", "failedAgent": error.agent, "planningError": str(error)[:300], "updatedAt": now()})
         completed = [name for name, record in _latest_records(project_id, run_id).items() if record and record.get("status") == "completed"]
         return jsonify({"error": str(error), "failedAgent": error.agent, "completedAgents": completed, "retryEndpoint": f"/api/projects/{project_id}/plan/retry"}), 503
     except Exception as error:
+        current_app.logger.exception("Blueprint processing failed project_id=%s.", project_id)
         ref.update({"planningStatus": "partial", "planningError": str(error)[:300], "updatedAt": now()})
         return jsonify({"error": "Blueprint processing failed after partial progress. Retry the incomplete agent from the project workspace."}), 503
 
@@ -109,21 +113,41 @@ def retry_plan(project_id):
 def ai_usage(project_id):
     project_for_user(project_id, g.user)
     records = [item.to_dict() or {} for item in db.collection("agentResults").where("projectId", "==", project_id).stream()]
+    records.extend(item.to_dict() or {} for item in db.collection("aiUsage").where("projectId", "==", project_id).stream())
     total = lambda key: sum(int(item.get(key, 0) or 0) for item in records)
     estimated = [float(item["estimatedCostUsd"]) for item in records if item.get("estimatedCostUsd") is not None]
-    latest = {}
+    cost_coverage_complete = all(item.get("estimatedCostUsd") is not None for item in records if item.get("totalTokens") is not None)
+    grouped = {}
     for record in records:
         name = record.get("agent")
-        if name and (name not in latest or int(record.get("sequence", 0) or 0) > int(latest[name].get("sequence", 0) or 0)):
-            latest[name] = record
+        if name:
+            grouped.setdefault(name, []).append(record)
+    agent_names = list(AGENT_NAMES) + sorted(name for name in grouped if name not in AGENT_NAMES)
+    agents = []
+    for name in agent_names:
+        rows = grouped.get(name, [])
+        if not rows:
+            agents.append({"agent": name, "model": None, "mode": None, "status": None, "latencyMs": None, "attempts": 0, "requests": 0, "inputTokens": 0, "outputTokens": 0, "totalTokens": 0, "estimatedCostUsd": None})
+            continue
+        latest = max(rows, key=lambda row: (int(row.get("sequence", 0) or 0), str(row.get("updatedAt") or row.get("createdAt") or "")))
+        agent_estimates = [float(row["estimatedCostUsd"]) for row in rows if row.get("estimatedCostUsd") is not None]
+        agents.append({
+            "agent": name, "model": latest.get("model"), "mode": latest.get("mode"), "status": latest.get("status"),
+            "latencyMs": latest.get("latencyMs"), "attempts": len(rows),
+            "requests": sum(int(row.get("requestCount", 0) or 0) for row in rows),
+            "inputTokens": sum(int(row.get("inputTokens", 0) or 0) for row in rows),
+            "outputTokens": sum(int(row.get("outputTokens", 0) or 0) for row in rows),
+            "totalTokens": sum(int(row.get("totalTokens", 0) or 0) for row in rows),
+            "estimatedCostUsd": round(sum(agent_estimates), 8) if agent_estimates else None,
+        })
     return jsonify({"usage": {
         "requests": total("requestCount"), "inputTokens": total("inputTokens"),
         "outputTokens": total("outputTokens"), "totalTokens": total("totalTokens"),
-        "estimatedCostUsd": round(sum(estimated), 8) if estimated else None,
-        "costEstimatesAvailable": bool(estimated),
+        "estimatedCostUsd": round(sum(estimated), 8) if estimated and cost_coverage_complete else None,
+        "costEstimatesAvailable": bool(estimated) and cost_coverage_complete,
         "requestLimit": current_app.config.get("AI_MAX_AGENT_REQUESTS_PER_PROJECT", 25),
         "tokenLimit": current_app.config.get("AI_MAX_TOKENS_PER_PROJECT", 100000),
-        "agents": [{"agent": name, "model": latest.get(name, {}).get("model"), "mode": latest.get(name, {}).get("mode"), "status": latest.get(name, {}).get("status"), "latencyMs": latest.get(name, {}).get("latencyMs"), "attempts": sum(1 for row in records if row.get("agent") == name), "requests": sum(int(row.get("requestCount", 0) or 0) for row in records if row.get("agent") == name), "inputTokens": sum(int(row.get("inputTokens", 0) or 0) for row in records if row.get("agent") == name), "outputTokens": sum(int(row.get("outputTokens", 0) or 0) for row in records if row.get("agent") == name), "totalTokens": sum(int(row.get("totalTokens", 0) or 0) for row in records if row.get("agent") == name), "estimatedCostUsd": round(sum(float(row["estimatedCostUsd"]) for row in records if row.get("agent") == name and row.get("estimatedCostUsd") is not None), 8) if any(row.get("agent") == name and row.get("estimatedCostUsd") is not None for row in records) else None} for name in AGENT_NAMES],
+        "agents": agents,
     }})
 
 
@@ -143,7 +167,7 @@ def suggest_plan_adjustment(project_id):
     _, project = project_for_user(project_id, g.user, write=True)
     updates = list(db.collection("progressUpdates").where("projectId", "==", project_id).stream())
     try:
-        suggestion = generate_json("You are an academic planning mentor. Analyze the current plan and progress. Suggest adjustments to future milestones without changing past work. Return JSON with keys summary, proposedChanges (array of objects with milestoneOrder, reason, suggestedTasks, revisedDeliverables), tradeoffs.", {"blueprint": project.get("blueprint"), "progressUpdates": [u.to_dict() for u in updates]})
+        suggestion = generate_json("You are an academic planning mentor. Analyze the current plan and progress. Suggest adjustments to future milestones without changing past work. Return JSON with keys summary, proposedChanges (array of objects with milestoneOrder, reason, suggestedTasks, revisedDeliverables), tradeoffs.", {"blueprint": project.get("blueprint"), "progressUpdates": [u.to_dict() for u in updates]}, usage_context={"projectId": project_id, "ownerId": project.get("ownerId"), "agent": "plan_adjustment"})
     except Exception as error:
         return jsonify({"error": friendly_failure(error, "plan adjustment service")}), 503
     if not isinstance(suggestion, dict) or not isinstance(suggestion.get("summary"), str) or not isinstance(suggestion.get("proposedChanges"), list):

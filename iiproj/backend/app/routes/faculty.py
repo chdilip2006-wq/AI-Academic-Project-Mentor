@@ -55,7 +55,7 @@ def generate_faculty_summary(project_id):
     progress = [serialize(item) for item in db.collection("progressUpdates").where("projectId", "==", project_id).stream()]
     from ..agents.groq import generate_json
     try:
-        result = generate_json("Summarize the student's project, progress, project health, and faculty attention points in 3-5 sentences. Use only supplied facts. Include existing risks where relevant; never invent completed work or results. Return JSON with key summary.", {"project": project, "milestones": milestones, "progress": progress, "risks": (project.get("blueprint") or {}).get("risks", {})})
+        result = generate_json("Summarize the student's project, progress, project health, and faculty attention points in 3-5 sentences. Use only supplied facts. Include existing risks where relevant; never invent completed work or results. Return JSON with key summary.", {"project": project, "milestones": milestones, "progress": progress, "risks": (project.get("blueprint") or {}).get("risks", {})}, usage_context={"projectId": project_id, "ownerId": project.get("ownerId"), "agent": "faculty_summary"})
     except Exception as error:
         message = str(error) if "Groq" in str(error) else "The faculty summary service is temporarily unavailable."
         return jsonify({"error": message}), 503

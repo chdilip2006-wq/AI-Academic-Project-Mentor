@@ -54,6 +54,7 @@ def friendly_failure(error, service):
     message = str(error)
     if (
         message.startswith("Groq rejected the API key")
+        or message.startswith("Groq rejected the request")
         or message.startswith("Groq access was denied")
         or message.startswith("Groq returned HTTP")
         or message.startswith("The Groq")
@@ -62,7 +63,13 @@ def friendly_failure(error, service):
         return message
     if "not configured" in message.lower():
         return "Groq is not configured. Add GROQ_API_KEY or the relevant agent-specific key to backend/.env and retry."
-    return f"The {service} is temporarily unavailable. Please retry."
+    if message.startswith("Groq connection failed"):
+        return "The backend could not connect to Groq. Check the server's internet connection and retry."
+    if message.startswith("Groq could not produce a valid response"):
+        return "Groq did not return a valid response after retry. Check GroqCloud service status and your account's request limits, then retry."
+    if isinstance(error, json.JSONDecodeError):
+        return "Groq returned a response the mentor could not read, even after retry. Please try again."
+    return f"The {service} failed ({type(error).__name__}). Check the backend terminal for the matching error log, then retry."
 
 
 def _http_status(error):
@@ -86,6 +93,35 @@ def _completion_text(response):
     if isinstance(content, list):
         content = "".join(part.get("text", "") for part in content if isinstance(part, dict))
     return content
+
+
+def _record_project_ai_usage(context, agent, model, usage=None, status="completed", latency_ms=0, mode="live", request_count=1):
+    if not context:
+        return
+    usage = usage or {}
+    input_tokens = usage.get("prompt_tokens")
+    output_tokens = usage.get("completion_tokens")
+    total_tokens = usage.get("total_tokens")
+    record = {
+        **context,
+        "agent": agent,
+        "model": model,
+        "mode": mode,
+        "status": status,
+        "requestCount": request_count,
+        "inputTokens": input_tokens,
+        "outputTokens": output_tokens,
+        "totalTokens": total_tokens,
+        "estimatedCostUsd": None,
+        "usageAvailable": total_tokens is not None,
+        "latencyMs": latency_ms,
+        "createdAt": now(),
+    }
+    try:
+        db.collection("aiUsage").document().set(record)
+    except Exception as error:
+        # Usage recording should never turn a successful AI action into a failed user request.
+        logger.warning("Project AI usage could not be saved project_id=%s agent=%s error_type=%s.", context.get("projectId"), agent, type(error).__name__)
 
 
 def _groq_completion(api_key, model, messages, timeout_ms, max_output_tokens):
@@ -125,9 +161,10 @@ def _groq_completion(api_key, model, messages, timeout_ms, max_output_tokens):
         raise RuntimeError(f"Groq connection failed: {type(error.reason).__name__}.") from error
 
 
-def generate_json(system_prompt, payload, retries=0):
+def generate_json(system_prompt, payload, retries=0, usage_context=None):
     """General-purpose AI actions (mentor, documents, and other non-planner workflows)."""
     if current_app.config.get("AI_MOCK_MODE"):
+        _record_project_ai_usage(usage_context, usage_context.get("agent", "project_ai") if usage_context else "project_ai", current_app.config.get("GROQ_MODEL", "mock"), status="mock", mode="mock", request_count=0)
         return mock_json(system_prompt, payload)
     api_key = current_app.config.get("GROQ_API_KEY")
     if not api_key:
@@ -141,12 +178,19 @@ def generate_json(system_prompt, payload, retries=0):
     ]
     last_error = None
     for attempt in range(max(0, retries) + 1):
+        started = time.perf_counter()
+        response_received = False
         try:
             response = _groq_completion(api_key, model, messages, timeout_ms, output_tokens)
+            response_received = True
+            usage = response.get("usage") or {}
+            _record_project_ai_usage(usage_context, usage_context.get("agent", "project_ai") if usage_context else "project_ai", response.get("model", model), usage=usage, latency_ms=round((time.perf_counter() - started) * 1000))
             return _parse_response(_completion_text(response))
         except Exception as error:
             last_error = error
             status = _http_status(error)
+            if not response_received:
+                _record_project_ai_usage(usage_context, usage_context.get("agent", "project_ai") if usage_context else "project_ai", model, status="failed", latency_ms=round((time.perf_counter() - started) * 1000))
             logger.warning("Groq request failed (attempt %s, HTTP %s): %s", attempt + 1, status or "unknown", type(error).__name__)
             if status in (401, 403):
                 raise RuntimeError(_groq_access_failure(error)) from error
@@ -178,6 +222,7 @@ def generate_agent_json(agent, system_prompt, payload, max_output_tokens=None):
     model = config["model"]
     output_cap = min(config["max_output_tokens"], max_output_tokens) if max_output_tokens else config["max_output_tokens"]
     if current_app.config.get("AI_MOCK_MODE"):
+        logger.info("AI agent=%s using mock fixture; Groq is not called.", agent)
         return mock_agent_result(agent), {
             "model": model, "status": "mock", "latencyMs": 0,
             "mode": "mock",
@@ -193,6 +238,7 @@ def generate_agent_json(agent, system_prompt, payload, max_output_tokens=None):
     ]
     started = time.perf_counter()
     try:
+        logger.info("AI agent=%s sending request to Groq model=%s.", agent, model)
         response = _groq_completion(config["api_key"], model, messages, config["timeout_ms"], output_cap)
         result = _parse_response(_completion_text(response))
         if agent == "technology":
@@ -215,10 +261,11 @@ def generate_agent_json(agent, system_prompt, payload, max_output_tokens=None):
             "estimatedCostUsd": estimated_cost, "usageAvailable": total_tokens is not None,
             "requestCount": 1, "maxOutputTokens": output_cap,
         }
+        logger.info("AI agent=%s received Groq response latency_ms=%s total_tokens=%s.", agent, latency_ms, total_tokens if total_tokens is not None else "unavailable")
         return result, metrics
     except Exception as error:
         status = _http_status(error)
-        logger.warning("%s agent request failed (HTTP %s): %s", agent, status or "unknown", type(error).__name__)
+        logger.warning("AI agent=%s Groq request failed http_status=%s error_type=%s.", agent, status or "unknown", type(error).__name__)
         if status in (401, 403):
             message = _groq_access_failure(error, f"{agent} agent")
         elif status == 404:
@@ -429,8 +476,8 @@ def latest_for_agent(records: list[dict[str, Any]], agent: str) -> dict[str, Any
 
 
 def _project_usage(project_id):
-    docs = db.collection("agentResults").where("projectId", "==", project_id).stream()
-    records = [item.to_dict() or {} for item in docs]
+    records = [item.to_dict() or {} for item in db.collection("agentResults").where("projectId", "==", project_id).stream()]
+    records.extend(item.to_dict() or {} for item in db.collection("aiUsage").where("projectId", "==", project_id).stream())
     return {
         "requests": sum(int(item.get("requestCount", 0) or 0) for item in records),
         "tokens": sum(int(item.get("totalTokens", 0) or 0) for item in records),
@@ -440,12 +487,15 @@ def _project_usage(project_id):
 def run_planning(project_id, run_id, project, profile, start_index=0):
     records = [item.to_dict() or {} for item in db.collection("agentResults").where("projectId", "==", project_id).where("runId", "==", run_id).stream()]
     results = {}
+    mode = "mock" if current_app.config.get("AI_MOCK_MODE") else "live"
+    logger.info("Blueprint planning started project_id=%s run_id=%s agent_count=%s mode=%s.", project_id, run_id, len(AGENT_PROMPTS), mode)
     for index, (name, prompt) in enumerate(AGENT_PROMPTS):
         if index < start_index:
             prior = latest_for_agent(records, name)
             if not prior or prior.get("status") != "completed" or not isinstance(prior.get("result"), dict):
                 raise AgentRunError(name, f"Completed {name} result is missing; restart planning from this agent.")
             results[name] = validate_agent_output(name, prior["result"])
+            logger.info("Blueprint step %s/%s agent=%s reused saved result.", index + 1, len(AGENT_PROMPTS), name)
             continue
         current_usage = _project_usage(project_id)
         max_requests = int(current_app.config.get("AI_MAX_AGENT_REQUESTS_PER_PROJECT", 25))
@@ -458,6 +508,7 @@ def run_planning(project_id, run_id, project, profile, start_index=0):
         is_mock = current_app.config.get("AI_MOCK_MODE")
         initial = {"projectId": project_id, "ownerId": project.get("ownerId"), "runId": run_id, "agent": name, "sequence": sequence, "status": "running", "mode": "mock" if is_mock else "live", "model": agent_config["model"], "requestCount": 0 if is_mock or not agent_config["api_key"] else 1, "createdAt": now()}
         agent_ref.set(initial)
+        logger.info("Blueprint step %s/%s agent=%s started mode=%s model=%s.", index + 1, len(AGENT_PROMPTS), name, initial["mode"], agent_config["model"])
         metrics = None
         try:
             max_output_tokens = max(1, min(agent_config["max_output_tokens"], max_tokens - current_usage["tokens"]))
@@ -467,12 +518,15 @@ def run_planning(project_id, run_id, project, profile, start_index=0):
             agent_ref.update(metrics)
             records.append({**initial, **metrics})
             results[name] = result
+            logger.info("Blueprint step %s/%s agent=%s completed latency_ms=%s tokens=%s.", index + 1, len(AGENT_PROMPTS), name, metrics.get("latencyMs", 0), metrics.get("totalTokens") if metrics.get("totalTokens") is not None else "unavailable")
         except Exception as error:
             metrics = metrics or getattr(error, "metrics", None) or {"model": agent_config["model"], "status": "failed", "requestCount": initial["requestCount"], "latencyMs": 0, "usageAvailable": False, "inputTokens": None, "outputTokens": None, "totalTokens": None, "estimatedCostUsd": None}
             metrics.update({"projectId": project_id, "ownerId": project.get("ownerId"), "runId": run_id, "agent": name, "sequence": sequence, "status": "failed", "error": str(error)[:400], "updatedAt": now()})
             agent_ref.update(metrics)
+            logger.error("Blueprint step %s/%s agent=%s failed error_type=%s.", index + 1, len(AGENT_PROMPTS), name, type(error).__name__)
             raise AgentRunError(name, str(error)) from error
     blueprint = {**results["scope"], "feasibility": results["feasibility"], "technology": results["technology"], "planning": results["milestones"], "risks": results["risks"], "generatedAt": None}
+    logger.info("Blueprint planning agents finished project_id=%s; assembling response.", project_id)
     return results, blueprint
 
 
