@@ -29,7 +29,11 @@ def chat(project_id):
     progress = list(db.collection("progressUpdates").where("projectId", "==", project_id).stream())
     milestones = list(db.collection("milestones").where("projectId", "==", project_id).stream())
     try:
-        response = generate_json("You are a supportive academic project mentor. Answer the student's latest question using the supplied profile, project blueprint, milestones, progress and previous conversation. Be clear and actionable. Do not claim project results or references. Return JSON with keys answer and suggestedNextSteps (array).", {"question": prompt, "profile": profile_snap.to_dict() if profile_snap.exists else {}, "project": project, "milestones": [m.to_dict() for m in milestones], "progress": [p.to_dict() for p in progress], "conversation": [d.to_dict() for d in recent[-12:]]})
+        response = generate_json(
+            "You are a supportive academic project mentor. Answer the student's latest question. The question may be unrelated to their project: for a simple general question, answer it briefly and then gently invite them to return to their project; do not refuse or treat an unrelated question as an error. For project questions, use the supplied project, profile, blueprint, milestones, and submitted progress. Treat those current records as authoritative; chat history may contain mistaken AI claims and must never override the records. For progress questions, report only work explicitly present in submitted progress or completed milestones. If no progress is recorded, say so plainly; never invent a project stack, repository, CI, completed work, percentage, schedule, or next steps. Keep answers concise and actionable. Do not claim project results or references. Return JSON with keys answer and suggestedNextSteps (array).",
+            {"question": prompt, "profile": profile_snap.to_dict() if profile_snap.exists else {}, "project": project, "milestones": [m.to_dict() for m in milestones], "progress": [p.to_dict() for p in progress], "conversation": [d.to_dict() for d in recent[-12:]]},
+            retries=1,
+        )
     except Exception as error:
         return jsonify({"error": friendly_failure(error, "AI mentor")}), 503
     if not isinstance(response, dict) or not isinstance(response.get("answer"), str) or not isinstance(response.get("suggestedNextSteps", []), list):
