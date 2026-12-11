@@ -5,8 +5,13 @@ from ..middleware.auth import require_auth
 from ..middleware.rate_limit import rate_limit
 from ..services.store import now, project_for_user, serialize
 from ..utils.validation import json_body, required_text
+from ..services.health import refresh_project_health
+from ..services.storage import store_content
 
 bp = Blueprint("mentor", __name__)
+
+ACTION_TYPES = {"update_project", "update_milestone", "record_progress", "generate_document", "create_project"}
+DOCUMENT_TYPES = {"synopsis", "problem-statement", "objectives", "literature-review-outline", "methodology", "system-requirements", "progress-report", "final-report-outline"}
 
 
 def _clip(value, limit=180):
@@ -56,9 +61,11 @@ def _mentor_project_context(project):
     return context
 
 
-def _mentor_profile_context(profile):
+def _mentor_profile_context(profile, account_name=None):
     profile = profile or {}
-    context = {key: _clip(profile.get(key), 350) for key in ("department", "year", "program", "interests", "previousProjectExperience") if profile.get(key) is not None}
+    context = {key: _clip(profile.get(key), 500) for key in ("bio", "department", "year", "program", "interests", "previousProjectExperience") if profile.get(key) is not None}
+    if isinstance(account_name, str) and account_name.strip():
+        context["name"] = _clip(account_name.strip(), 120)
     skills = profile.get("skills")
     if isinstance(skills, list):
         context["skills"] = [{"name": _clip(item.get("name"), 80), "level": _clip(item.get("level"), 30)} for item in skills[:12] if isinstance(item, dict)]
@@ -67,7 +74,10 @@ def _mentor_profile_context(profile):
         context["programmingLanguages"] = _clip_items(languages, 12, 60)
     assessment = profile.get("skillAssessment")
     if isinstance(assessment, dict):
-        context["skillAssessment"] = {"domains": [{key: _clip(domain.get(key), 100) for key in ("domain", "correct", "total", "signal") if domain.get(key) is not None} for domain in assessment.get("domains", [])[:8] if isinstance(domain, dict)]}
+        domains = [{key: _clip(domain.get(key), 100) for key in ("domain", "correct", "total", "signal") if domain.get(key) is not None} for domain in assessment.get("domains", [])[:8] if isinstance(domain, dict)]
+        context["skillAssessment"] = {"totalCorrect": _clip(assessment.get("totalCorrect")), "totalQuestions": _clip(assessment.get("totalQuestions")), "domains": domains}
+        context["demonstratedStrengths"] = [item["domain"] for item in domains if item.get("signal") == "Demonstrated strength"]
+        context["developingAreas"] = [item["domain"] for item in domains if item.get("signal") in ("Developing", "Build foundations")]
     return context
 
 
@@ -111,8 +121,8 @@ def chat(project_id):
         milestones.sort(key=lambda item: int((item.to_dict() or {}).get("order", 0) or 0))
         profile = profile_snap.to_dict() if profile_snap.exists else {}
         response = generate_json(
-            "You are a supportive academic project mentor. Answer the student's latest question. The question may be unrelated to their project: for a simple general question, answer it briefly and then gently invite them to return to their project; do not refuse or treat an unrelated question as an error. For project questions, use the supplied project, profile, blueprint, milestones, and submitted progress. Treat those current records as authoritative; chat history may contain mistaken AI claims and must never override the records. For progress questions, report only work explicitly present in submitted progress or completed milestones. If no progress is recorded, say so plainly; never invent a project stack, repository, CI, completed work, percentage, schedule, or next steps. Keep answers concise and actionable. Do not claim project results or references. Return JSON with keys answer and suggestedNextSteps (array).",
-            {"question": prompt, "profile": _mentor_profile_context(profile), "project": _mentor_project_context(project), "milestones": [_mentor_milestone_context(item) for item in milestones[:8]], "progress": [_mentor_progress_context(item) for item in progress[-6:]], "conversation": [_mentor_conversation_context(item) for item in recent_context[-6:]]},
+            "You are a supportive academic project mentor and assistant. Answer the latest question. For simple unrelated questions, answer briefly and invite the student back to the project. Personalize using supplied profile details: if asked the student's name, use profile.name; discuss listed skills, demonstrated strengths, and developing areas tactfully and as assessment signals, not fixed judgments. Never say profile information is unavailable when it is present in the supplied context. If a profile detail is absent, say it is not listed rather than guessing. Use supplied current records as authoritative; never invent progress, results, schedule, technologies, or citations. If the student explicitly asks you to perform a change, prepare a structured action proposal instead of claiming it is done. Never propose a write action unless the user clearly requested it; ask a clarifying question in answer when details are missing. Allowed action types and exact payloads: update_project {title?,idea?}; update_milestone {milestoneOrder, status?,progress?,description?,completedTasks?,challenges?}; record_progress {summary,completedTasks?,challenges?,week?}; generate_document {type}; create_project {title,idea,domain?}. For document type use one of synopsis, problem-statement, objectives, literature-review-outline, methodology, system-requirements, progress-report, final-report-outline. For update_milestone use an order from supplied milestones and status Not Started, In Progress, Completed, or Delayed. Return JSON with answer, suggestedNextSteps array, and action (null or {type,payload}). The action is only a proposal and will require student confirmation.",
+            {"question": prompt, "profile": _mentor_profile_context(profile, g.user.get("name")), "project": _mentor_project_context(project), "milestones": [_mentor_milestone_context(item) for item in milestones[:8]], "progress": [_mentor_progress_context(item) for item in progress[-6:]], "conversation": [_mentor_conversation_context(item) for item in recent_context[-6:]]},
             retries=1,
             usage_context={"projectId": project_id, "ownerId": project.get("ownerId"), "agent": "mentor"},
         )
@@ -121,8 +131,125 @@ def chat(project_id):
         return jsonify({"error": friendly_failure(error, "AI mentor")}), 503
     if not isinstance(response, dict) or not isinstance(response.get("answer"), str) or not isinstance(response.get("suggestedNextSteps", []), list):
         return jsonify({"error": "The AI mentor returned an invalid response. Please retry."}), 502
+    action = response.get("action")
+    if action is not None and (not isinstance(action, dict) or action.get("type") not in ACTION_TYPES or not isinstance(action.get("payload"), dict)):
+        action = None
     timestamp = now()
     user_ref, ai_ref = db.collection("mentorChats").document(), db.collection("mentorChats").document()
     user_ref.set({"projectId": project_id, "ownerId": g.user["uid"], "role": "user", "content": prompt, "createdAt": timestamp})
-    ai_ref.set({"projectId": project_id, "ownerId": g.user["uid"], "role": "assistant", "content": response.get("answer", ""), "suggestedNextSteps": response.get("suggestedNextSteps", []), "createdAt": timestamp})
-    return jsonify({"reply": {"id": ai_ref.id, "role": "assistant", **response, "createdAt": timestamp.isoformat()}})
+    saved = {"projectId": project_id, "ownerId": g.user["uid"], "role": "assistant", "content": response.get("answer", ""), "suggestedNextSteps": response.get("suggestedNextSteps", []), "createdAt": timestamp}
+    if action:
+        saved.update({"action": action, "actionStatus": "pending"})
+    ai_ref.set(saved)
+    return jsonify({"reply": {"id": ai_ref.id, "role": "assistant", **response, **({"actionStatus": "pending"} if action else {}), "createdAt": timestamp.isoformat()}})
+
+
+def _action_error(message, status=400):
+    return jsonify({"error": message}), status
+
+
+@bp.post("/projects/<project_id>/chat/<message_id>/confirm")
+@rate_limit(20, 60)
+@require_auth("student")
+def confirm_action(project_id, message_id):
+    project_ref, project = project_for_user(project_id, g.user, write=True)
+    ref = db.collection("mentorChats").document(message_id)
+    snap = ref.get()
+    proposal = snap.to_dict() if snap.exists else {}
+    if proposal.get("projectId") != project_id or proposal.get("ownerId") != g.user["uid"] or proposal.get("role") != "assistant":
+        return _action_error("Action proposal not found.", 404)
+    if proposal.get("actionStatus") != "pending":
+        return _action_error("This proposal has already been processed.", 409)
+    action = proposal.get("action") or {}
+    kind, payload = action.get("type"), action.get("payload") or {}
+    if kind not in ACTION_TYPES or not isinstance(payload, dict):
+        return _action_error("This action proposal is invalid.", 400)
+    claimed = ref.collection.update_one({"_id": ref._doc_id, "actionStatus": "pending"}, {"$set": {"actionStatus": "processing"}})
+    if not claimed.matched_count:
+        return _action_error("This proposal has already been processed.", 409)
+
+    result = {}
+    if kind == "update_project":
+        if project.get("status") == "completed": return _action_error("Completed projects cannot be edited.", 409)
+        changes = {}
+        for key, limit, minimum in (("title", 140, 1), ("idea", 3000, 10)):
+            if key in payload:
+                value = payload[key]
+                if not isinstance(value, str) or not minimum <= len(value.strip()) <= limit: return _action_error(f"Proposed {key} is invalid.")
+                changes[key] = value.strip()
+        if not changes: return _action_error("The proposal contains no project changes.")
+        changes["updatedAt"] = now(); project_ref.update(changes)
+        result = {"message": "Project details updated.", "project": {**project, **changes, "id": project_id}}
+    elif kind == "create_project":
+        title, idea = payload.get("title"), payload.get("idea")
+        if not isinstance(title, str) or not 1 <= len(title.strip()) <= 140 or not isinstance(idea, str) or not 10 <= len(idea.strip()) <= 3000: return _action_error("The proposed project title or description is invalid.")
+        new_ref = db.collection("projects").document(); timestamp = now()
+        created = {"ownerId": g.user["uid"], "studentId": g.user["uid"], "facultyId": None, "title": title.strip(), "idea": idea.strip(), "domain": str(payload.get("domain", ""))[:100], "status": "submitted", "planningStatus": "pending", "overallProgress": 0, "health": "On Track", "createdAt": timestamp, "updatedAt": timestamp}
+        new_ref.set(created); result = {"message": "Project created. Open it to generate the blueprint.", "project": {**created, "id": new_ref.id}}
+    elif kind == "update_milestone":
+        try: order = int(payload.get("milestoneOrder"))
+        except (ValueError, TypeError): return _action_error("The proposed milestone is invalid.")
+        docs = list(db.collection("milestones").where("projectId", "==", project_id).stream())
+        target = next((item for item in docs if int((item.to_dict() or {}).get("order", 0) or 0) == order), None)
+        if not target: return _action_error("The proposed milestone was not found.", 404)
+        changes = {}
+        for key in ("description", "challenges"):
+            if key in payload:
+                value, limit = payload[key], 3000 if key == "description" else 1500
+                if not isinstance(value, str) or len(value) > limit: return _action_error(f"Proposed {key} is invalid.")
+                changes[key] = value
+        if "completedTasks" in payload:
+            tasks = payload["completedTasks"]
+            if not isinstance(tasks, list) or len(tasks) > 30 or any(not isinstance(x, str) or len(x) > 300 for x in tasks): return _action_error("Proposed completed tasks are invalid.")
+            changes["completedTasks"] = tasks
+        if "status" in payload:
+            if payload["status"] not in {"Not Started", "In Progress", "Completed", "Delayed"}: return _action_error("Proposed milestone status is invalid.")
+            changes["status"] = payload["status"]
+        if "progress" in payload:
+            try: value = int(payload["progress"])
+            except (ValueError, TypeError): return _action_error("Proposed milestone progress is invalid.")
+            if not 0 <= value <= 100: return _action_error("Proposed milestone progress is invalid.")
+            changes["progress"] = value
+            if value == 100: changes["status"] = "Completed"
+            elif value > 0 and "status" not in changes: changes["status"] = "In Progress"
+        if not changes: return _action_error("The proposal contains no milestone changes.")
+        changes["updatedAt"] = now(); db.collection("milestones").document(target.id).update(changes)
+        result = {"message": f"Milestone {order} updated.", "projectHealth": refresh_project_health(project_id)}
+    elif kind == "record_progress":
+        summary, tasks, challenges, week = payload.get("summary"), payload.get("completedTasks", []), payload.get("challenges", ""), payload.get("week")
+        if not isinstance(summary, str) or not summary.strip() or len(summary) > 3000: return _action_error("Proposed progress summary is invalid.")
+        if not isinstance(tasks, list) or len(tasks) > 30 or any(not isinstance(x, str) or len(x) > 300 for x in tasks): return _action_error("Proposed completed tasks are invalid.")
+        if not isinstance(challenges, str) or len(challenges) > 1500: return _action_error("Proposed challenges are invalid.")
+        if week not in (None, ""):
+            try: week = int(week)
+            except (ValueError, TypeError): return _action_error("Proposed week is invalid.")
+            if not 1 <= week <= 52: return _action_error("Proposed week is invalid.")
+        progress_ref = db.collection("progressUpdates").document(); record = {"projectId": project_id, "ownerId": g.user["uid"], "summary": summary.strip(), "completedTasks": tasks, "challenges": challenges, "week": week, "createdAt": now()}
+        progress_ref.set(record); result = {"message": "Progress report recorded.", "progressUpdate": {**record, "id": progress_ref.id}, "projectHealth": refresh_project_health(project_id)}
+    else:  # generate_document
+        doc_type = payload.get("type")
+        if doc_type not in DOCUMENT_TYPES: return _action_error("The requested document type is not supported.")
+        updates = list(db.collection("progressUpdates").where("projectId", "==", project_id).stream()) if doc_type == "progress-report" else []
+        try:
+            generated = generate_json("You are an academic writing assistant. Draft the requested academic project document using only supplied facts. Never invent findings, data, citations or references. Mark missing facts as [To be completed by student]. Return JSON with title and content.", {"documentType": doc_type, "project": project, "progressUpdates": [u.to_dict() for u in updates]}, usage_context={"projectId": project_id, "ownerId": project.get("ownerId"), "agent": "document_generator"})
+            content = generated.get("content") if isinstance(generated, dict) else None
+            if not isinstance(content, str) or not content.strip(): return _action_error("The document generator returned an invalid result.", 502)
+            stored = store_content(f"{doc_type}-{int(now().timestamp())}.md", content.encode("utf-8"), "text/markdown; charset=utf-8")
+            document_ref = db.collection("generatedDocuments").document(); record = {"projectId": project_id, "ownerId": g.user["uid"], "type": doc_type, "title": str(generated.get("title", doc_type.replace("-", " ").title()))[:180], **stored, "createdAt": now()}
+            document_ref.set(record); result = {"message": "Document generated and saved.", "document": {"id": document_ref.id, "title": record["title"], "type": doc_type, "preview": content}}
+        except Exception as error:
+            current_app.logger.exception("Mentor document action failed project_id=%s.", project_id)
+            return jsonify({"error": friendly_failure(error, "document generator")}), 503
+    ref.update({"actionStatus": "completed", "actionResult": result, "actionCompletedAt": now()})
+    return jsonify(result)
+
+
+@bp.post("/projects/<project_id>/chat/<message_id>/cancel")
+@require_auth("student")
+def cancel_action(project_id, message_id):
+    project_for_user(project_id, g.user, write=True)
+    ref = db.collection("mentorChats").document(message_id); snap = ref.get(); proposal = snap.to_dict() if snap.exists else {}
+    if proposal.get("projectId") != project_id or proposal.get("ownerId") != g.user["uid"]: return _action_error("Action proposal not found.", 404)
+    if proposal.get("actionStatus") != "pending": return _action_error("This proposal has already been processed.", 409)
+    ref.update({"actionStatus": "cancelled", "actionCompletedAt": now()})
+    return jsonify({"message": "Action cancelled."})

@@ -544,6 +544,19 @@ def mock_agent_result(agent):
 def mock_json(system_prompt, payload):
     prompt = system_prompt.lower()
     if "mentor" in prompt:
+        question = str(payload.get("question", "")).lower() if isinstance(payload, dict) else ""
+        profile = payload.get("profile", {}) if isinstance(payload, dict) else {}
+        if isinstance(profile, dict) and "name" in question and profile.get("name"):
+            return {"answer": f"Your name is {profile['name']}.", "suggestedNextSteps": [], "action": None}
+        if isinstance(profile, dict) and any(word in question for word in ("skill", "strength", "weakness", "develop")):
+            skills = profile.get("skills", [])
+            strengths = profile.get("demonstratedStrengths", [])
+            developing = profile.get("developingAreas", [])
+            details = []
+            if skills: details.append("Your listed skills include " + ", ".join(f"{item['name']} ({item['level']})" for item in skills if isinstance(item, dict) and item.get("name")))
+            if strengths: details.append("Your assessment signals strengths in " + ", ".join(strengths))
+            if developing: details.append("It suggests areas to keep building in " + ", ".join(developing))
+            if details: return {"answer": ". ".join(details) + ".", "suggestedNextSteps": [], "action": None}
         return {"answer": "Mock mode is enabled. Use the project plan to break the next task into a small testable step.", "suggestedNextSteps": ["Choose one milestone task", "Define how to verify it"]}
     if "risk" in prompt:
         return {"summary": "Mock risk review based on the supplied project context.", **mock_agent_result("risks")}
