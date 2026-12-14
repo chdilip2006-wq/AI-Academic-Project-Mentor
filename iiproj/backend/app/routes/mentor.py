@@ -1,4 +1,5 @@
 from flask import Blueprint, current_app, g, jsonify
+import re
 from ..agents.groq import generate_json, friendly_failure
 from ..extensions import db
 from ..middleware.auth import require_auth
@@ -7,10 +8,11 @@ from ..services.store import now, project_for_user, serialize
 from ..utils.validation import json_body, required_text
 from ..services.health import refresh_project_health
 from ..services.storage import store_content
+from ..services.document_formatting import professionalize_document, professionalize_progress_report
 
 bp = Blueprint("mentor", __name__)
 
-ACTION_TYPES = {"update_project", "update_milestone", "record_progress", "generate_document", "create_project"}
+ACTION_TYPES = {"update_project", "update_milestone", "record_progress", "generate_document", "save_document", "create_project"}
 DOCUMENT_TYPES = {"synopsis", "problem-statement", "objectives", "literature-review-outline", "methodology", "system-requirements", "progress-report", "final-report-outline"}
 
 
@@ -95,6 +97,29 @@ def _mentor_conversation_context(item):
     return {"role": _clip(item.get("role"), 20), "content": _clip(item.get("content"), 700), "suggestedNextSteps": _clip_items(item.get("suggestedNextSteps"), 3, 120)}
 
 
+def _requested_document_save(message):
+    text = message.lower()
+    return bool(re.search(r"\b(save\w*|add\w*|store\w*|attach\w*|put)\b", text) and re.search(r"\b(document|documents|report)\b", text))
+
+
+def _recent_report_source(messages):
+    candidates = []
+    for item in messages:
+        content = item.get("content") if item.get("role") == "assistant" else None
+        if not isinstance(content, str) or len(content.strip()) < 180:
+            continue
+        normalized = content.strip()
+        first_part = normalized[:450].lower()
+        score = min(len(normalized) // 900, 3)
+        score += 4 if "report" in first_part else 0
+        score += 2 if "completed tasks" in normalized.lower() else 0
+        score += 2 if "deliverables" in normalized.lower() else 0
+        score += 1 if re.search(r"(?m)^\s*(?:[-*]|\d+\.)\s+", normalized) else 0
+        score -= 2 if "progress log" in first_part else 0
+        candidates.append((score, normalized[-12000:]))
+    return max(candidates, default=(0, ""), key=lambda candidate: candidate[0])[1]
+
+
 @bp.get("/projects/<project_id>/chat")
 @require_auth("student")
 def history(project_id):
@@ -121,7 +146,7 @@ def chat(project_id):
         milestones.sort(key=lambda item: int((item.to_dict() or {}).get("order", 0) or 0))
         profile = profile_snap.to_dict() if profile_snap.exists else {}
         response = generate_json(
-            "You are a supportive academic project mentor and assistant. Answer the latest question. For simple unrelated questions, answer briefly and invite the student back to the project. Personalize using supplied profile details: if asked the student's name, use profile.name; discuss listed skills, demonstrated strengths, and developing areas tactfully and as assessment signals, not fixed judgments. Never say profile information is unavailable when it is present in the supplied context. If a profile detail is absent, say it is not listed rather than guessing. Use supplied current records as authoritative; never invent progress, results, schedule, technologies, or citations. If the student explicitly asks you to perform a change, prepare a structured action proposal instead of claiming it is done. Never propose a write action unless the user clearly requested it; ask a clarifying question in answer when details are missing. Allowed action types and exact payloads: update_project {title?,idea?}; update_milestone {milestoneOrder, status?,progress?,description?,completedTasks?,challenges?}; record_progress {summary,completedTasks?,challenges?,week?}; generate_document {type}; create_project {title,idea,domain?}. For document type use one of synopsis, problem-statement, objectives, literature-review-outline, methodology, system-requirements, progress-report, final-report-outline. For update_milestone use an order from supplied milestones and status Not Started, In Progress, Completed, or Delayed. Return JSON with answer, suggestedNextSteps array, and action (null or {type,payload}). The action is only a proposal and will require student confirmation.",
+            "You are a supportive academic project mentor and assistant. Answer the latest question. For simple unrelated questions, answer briefly and invite the student back to the project. Personalize using supplied profile details: if asked the student's name, use profile.name; discuss listed skills, demonstrated strengths, and developing areas tactfully and as assessment signals, not fixed judgments. Never say profile information is unavailable when it is present in the supplied context. If a profile detail is absent, say it is not listed rather than guessing. Use supplied current records as authoritative; never invent progress, results, schedule, technologies, or citations. Distinguish document saving from progress tracking: if the user asks to save/add/store a report or document in Saved Documents, use save_document; never use record_progress for that request. Use record_progress only when they ask to log project work/progress. If the student explicitly asks you to perform a change, prepare a structured action proposal instead of claiming it is done. Never propose a write action unless the user clearly requested it; ask a clarifying question in answer when details are missing. Allowed action types and exact payloads: update_project {title?,idea?}; update_milestone {milestoneOrder, status?,progress?,description?,completedTasks?,challenges?}; record_progress {summary,completedTasks?,challenges?,week?}; generate_document {type}; save_document {title,content,type}; create_project {title,idea,domain?}. For document type use one of synopsis, problem-statement, objectives, literature-review-outline, methodology, system-requirements, progress-report, final-report-outline. For save_document, save the requested report content to the document library. For update_milestone use an order from supplied milestones and status Not Started, In Progress, Completed, or Delayed. Return JSON with answer, suggestedNextSteps array, and action (null or {type,payload}). The action is only a proposal and will require student confirmation.",
             {"question": prompt, "profile": _mentor_profile_context(profile, g.user.get("name")), "project": _mentor_project_context(project), "milestones": [_mentor_milestone_context(item) for item in milestones[:8]], "progress": [_mentor_progress_context(item) for item in progress[-6:]], "conversation": [_mentor_conversation_context(item) for item in recent_context[-6:]]},
             retries=1,
             usage_context={"projectId": project_id, "ownerId": project.get("ownerId"), "agent": "mentor"},
@@ -132,6 +157,13 @@ def chat(project_id):
     if not isinstance(response, dict) or not isinstance(response.get("answer"), str) or not isinstance(response.get("suggestedNextSteps", []), list):
         return jsonify({"error": "The AI mentor returned an invalid response. Please retry."}), 502
     action = response.get("action")
+    if _requested_document_save(prompt):
+        report_content = _recent_report_source(recent_context)
+        if report_content:
+            report_title, report_content = professionalize_progress_report(report_content)
+            action = {"type": "save_document", "payload": {"title": report_title, "content": report_content, "type": "progress-report"}}
+            response["answer"] = "I found the report in our chat. Confirm below and I’ll save it to this project’s Saved Documents."
+            response["suggestedNextSteps"] = []
     if action is not None and (not isinstance(action, dict) or action.get("type") not in ACTION_TYPES or not isinstance(action.get("payload"), dict)):
         action = None
     timestamp = now()
@@ -226,16 +258,32 @@ def confirm_action(project_id, message_id):
             if not 1 <= week <= 52: return _action_error("Proposed week is invalid.")
         progress_ref = db.collection("progressUpdates").document(); record = {"projectId": project_id, "ownerId": g.user["uid"], "summary": summary.strip(), "completedTasks": tasks, "challenges": challenges, "week": week, "createdAt": now()}
         progress_ref.set(record); result = {"message": "Progress report recorded.", "progressUpdate": {**record, "id": progress_ref.id}, "projectHealth": refresh_project_health(project_id)}
+    elif kind == "save_document":
+        title, content, doc_type = payload.get("title"), payload.get("content"), payload.get("type", "progress-report")
+        if not isinstance(title, str) or not title.strip() or len(title.strip()) > 180: return _action_error("The proposed document title is invalid.")
+        if not isinstance(content, str) or not content.strip() or len(content.encode("utf-8")) > 200000: return _action_error("The proposed document content is empty or too large.")
+        if doc_type not in DOCUMENT_TYPES: return _action_error("The proposed document type is not supported.")
+        title, content = professionalize_document(title, content, doc_type)
+        try:
+            stored = store_content("saved-mentor-report.md", content.encode("utf-8"), "text/markdown; charset=utf-8")
+        except ValueError as error:
+            return _action_error(str(error), 400)
+        document_ref = db.collection("generatedDocuments").document()
+        record = {"projectId": project_id, "ownerId": g.user["uid"], "type": doc_type, "title": title.strip(), **stored, "createdAt": now()}
+        document_ref.set(record)
+        result = {"message": "Report saved to Saved Documents.", "document": {"id": document_ref.id, "title": record["title"], "type": doc_type, "preview": content}}
     else:  # generate_document
         doc_type = payload.get("type")
         if doc_type not in DOCUMENT_TYPES: return _action_error("The requested document type is not supported.")
         updates = list(db.collection("progressUpdates").where("projectId", "==", project_id).stream()) if doc_type == "progress-report" else []
         try:
-            generated = generate_json("You are an academic writing assistant. Draft the requested academic project document using only supplied facts. Never invent findings, data, citations or references. Mark missing facts as [To be completed by student]. Return JSON with title and content.", {"documentType": doc_type, "project": project, "progressUpdates": [u.to_dict() for u in updates]}, usage_context={"projectId": project_id, "ownerId": project.get("ownerId"), "agent": "document_generator"})
+            generated = generate_json("You are an academic document writer. Return only the requested document itself in professional academic style, with a clear title, useful section headings, concise paragraphs and lists. Do not include greetings, chatty introductions, offers of help, or conversational sign-offs. Use only supplied facts; do not invent findings, data, citations or references. Mark missing facts as [To be completed by student]. Return JSON with title and Markdown content.", {"documentType": doc_type, "project": project, "progressUpdates": [u.to_dict() for u in updates]}, usage_context={"projectId": project_id, "ownerId": project.get("ownerId"), "agent": "document_generator"})
             content = generated.get("content") if isinstance(generated, dict) else None
             if not isinstance(content, str) or not content.strip(): return _action_error("The document generator returned an invalid result.", 502)
+            title = str(generated.get("title", doc_type.replace("-", " ").title()))
+            title, content = professionalize_document(title, content, doc_type)
             stored = store_content(f"{doc_type}-{int(now().timestamp())}.md", content.encode("utf-8"), "text/markdown; charset=utf-8")
-            document_ref = db.collection("generatedDocuments").document(); record = {"projectId": project_id, "ownerId": g.user["uid"], "type": doc_type, "title": str(generated.get("title", doc_type.replace("-", " ").title()))[:180], **stored, "createdAt": now()}
+            document_ref = db.collection("generatedDocuments").document(); record = {"projectId": project_id, "ownerId": g.user["uid"], "type": doc_type, "title": title, **stored, "createdAt": now()}
             document_ref.set(record); result = {"message": "Document generated and saved.", "document": {"id": document_ref.id, "title": record["title"], "type": doc_type, "preview": content}}
         except Exception as error:
             current_app.logger.exception("Mentor document action failed project_id=%s.", project_id)
