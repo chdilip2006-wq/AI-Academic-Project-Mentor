@@ -1,0 +1,79 @@
+/* AI mentor chat (Milestone 3). Scoped to .mentor-v2 so it overrides the older, very small chat styles. */
+.mentor-v2 { max-width: 960px }
+.mentor-v2 .mentor-shell { height: min(820px, calc(100vh - 150px)); min-height: 560px }
+.mentor-v2 .mentor-header { flex-wrap: wrap; gap: 12px; padding: 14px 20px }
+.mentor-v2 .mentor-title { min-width: 0 }
+.mentor-v2 .mentor-header h2 { font-size: 16px; margin: 0 0 3px }
+.mentor-v2 .mentor-header p { font-size: 12px }
+.mentor-v2 .mentor-links { display: flex; gap: 6px; margin-left: 14px }
+.mentor-v2 .mentor-links a { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600; color: #3d5fcf; padding: 8px 10px; border-radius: 8px }
+.mentor-v2 .mentor-links a:hover { background: #f1f5ff }
+.mentor-v2 .mentor-clear { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; border: 1px solid #e6eaf0; background: #fff; color: #6a7685; font-size: 12px; font-weight: 600; border-radius: 8px; padding: 7px 10px }
+.mentor-v2 .mentor-clear:hover:not(:disabled) { color: #a34b4b; border-color: #f0d5d5 }
+.mentor-v2 .mentor-clear + .mentor-ai-badge { margin-left: 0 }
+.mentor-v2 .mentor-ai-badge { font-size: 10px }
+
+.mentor-context { margin: 12px 18px 0; padding: 12px 14px; border: 1px solid #edf0f4; border-radius: 10px; background: #fafbfd; display: flex; flex-wrap: wrap; align-items: center; gap: 12px 26px; font-size: 13px; color: #3f4b5a }
+.mentor-context a { color: #3d5fcf; font-weight: 600 }
+.mc-item { display: flex; flex-direction: column; gap: 4px; min-width: 0 }
+.mc-item small { font-size: 10px; font-weight: 700; letter-spacing: .1em; text-transform: uppercase; color: #9aa4af }
+.mc-item b { font-size: 14px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap }
+.mc-item b em { font-style: normal; font-weight: 500; color: #8a95a2; font-size: 12px }
+.mc-pace { flex: 1; min-width: 200px; max-width: 320px }
+.mc-bar { position: relative; height: 8px; background: #e9edf3; border-radius: 10px }
+.mc-bar span { display: block; height: 100%; border-radius: 10px; background: #4f78e0; transition: width .3s }
+.mc-bar i { position: absolute; top: -3px; width: 2px; height: 14px; background: #8a97b5; border-radius: 2px; transform: translateX(-1px) }
+.mc-focus { flex: 1; min-width: 200px }
+.mc-state { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; font-weight: 700; border-radius: 20px; padding: 3px 9px; background: #f0f3f8; color: #5b6b80 }
+.mc-state.behind { background: #fff0dc; color: #9a5a14 }
+.mc-state.current { background: #e8eefc; color: #3558c8 }
+.mc-review { margin-left: auto; font-size: 13px; background: #fff8ec; border: 1px solid #f3dfbd; color: #7d5116 !important; padding: 8px 12px; border-radius: 8px }
+
+.mentor-v2 .chat-stream { padding: 20px; gap: 18px }
+.mentor-v2 .mentor-welcome { max-width: 520px }
+.mentor-v2 .mentor-welcome h3 { font-size: 19px }
+.mentor-v2 .mentor-welcome > p { font-size: 14px }
+.mentor-v2 .prompt-suggestions { gap: 8px }
+.mentor-v2 .prompt-suggestions button { font-size: 13px; padding: 9px 14px; text-align: left }
+.mentor-v2 .chat-message { max-width: 86% }
+.mentor-v2 .chat-message.pending { opacity: .75 }
+.mentor-v2 .chat-avatar { width: 30px; height: 30px }
+.mentor-v2 .chat-bubble { padding: 12px 15px; min-width: 0 }
+.mentor-v2 .chat-author { font-size: 11px; display: flex; gap: 8px; align-items: baseline }
+.mentor-v2 .chat-author time { font-weight: 500; color: #b0b8c2 }
+.mentor-v2 .chat-bubble p { font-size: 14px; line-height: 1.6; color: #354252; margin: 6px 0 0; white-space: pre-wrap; overflow-wrap: anywhere }
+.chat-answer p { white-space: normal !important }
+.chat-answer ul, .chat-answer ol { margin: 6px 0 0; padding-left: 20px; font-size: 14px; line-height: 1.6; color: #354252 }
+.chat-answer li { margin: 2px 0 }
+.mentor-v2 .next-steps { font-size: 13px; margin-top: 12px; padding-top: 10px }
+.mentor-v2 .next-steps b { font-size: 12px; color: #3f4b5a }
+.mentor-v2 .next-steps ul { list-style: none; padding: 0; margin: 6px 0 0; display: flex; flex-direction: column; gap: 6px }
+.mentor-v2 .next-steps li { display: flex; align-items: center; gap: 10px; background: #f6f8fc; border-radius: 8px; padding: 7px 10px; margin: 0 }
+.mentor-v2 .next-steps li span { flex: 1 }
+.mentor-v2 .next-steps li button { border: 1px solid #d9e2f8; background: #fff; color: #3d5fcf; font-size: 12px; font-weight: 600; border-radius: 6px; padding: 4px 9px; flex: none }
+.mentor-v2 .next-steps li button:hover:not(:disabled) { background: #eef3ff }
+.mentor-v2 .typing { font-size: 13px }
+.mentor-v2 .typing span { width: 6px; height: 6px }
+
+.mentor-v2 .chat-error { margin: 0 18px 10px; font-size: 13px }
+.mentor-v2 .chat-error span { flex: 1 }
+.mentor-v2 .chat-error button { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 700; text-decoration: none; border: 1px solid #f0caca; background: #fff; border-radius: 6px; padding: 5px 10px; flex: none; margin-left: 0 }
+.mentor-v2 .chat-composer { padding: 12px 18px 10px; grid-template-columns: 1fr 44px; gap: 6px 10px }
+.mentor-v2 .chat-composer textarea { font-size: 14px; padding: 11px 12px; max-height: 160px; line-height: 1.5; border-radius: 9px }
+.mentor-v2 .chat-composer > button { border-radius: 9px; min-height: 44px }
+.mentor-v2 .chat-composer small { font-size: 11px }
+.mentor-v2 button:focus-visible, .mentor-v2 a:focus-visible, .mentor-v2 textarea:focus-visible { outline: 3px solid #9cb3f3; outline-offset: 2px }
+
+@media (max-width: 760px) {
+  .mentor-v2 .mentor-links { margin-left: 0; order: 5; width: 100% }
+  .mentor-v2 .mentor-ai-badge { display: none }
+  .mentor-v2 .chat-message { max-width: 96% }
+  .mc-review { margin-left: 0 }
+}
+.mentor-v2 .mentor-clear + .mentor-ai-badge { display: none }
+@media (max-width: 760px) {
+  .mentor-v2 .mentor-shell { height: auto; min-height: calc(100vh - 120px) }
+  .mentor-v2 .chat-stream { min-height: 340px }
+  .mentor-context { margin: 10px 12px 0; padding: 10px 12px; gap: 8px 16px }
+  .mentor-v2 .mentor-header p { display: none }
+}
