@@ -41,7 +41,7 @@ def initialize_mongodb(config):
         "generatedDocuments": [("projectId", 1)], "facultyAssignments": [("studentId", 1), ("facultyId", 1)],
         "agentResults": [("projectId", 1)], "aiUsage": [("projectId", 1)], "studentProfiles": [("uid", 1)],
         "riskAssessments": [("projectId", 1)], "planSuggestions": [("projectId", 1)],
-        "blueprintHistory": [("projectId", 1)],
+        "blueprintHistory": [("projectId", 1)], "mentorSessions": [("projectId", 1), ("ownerId", 1)],
         "facultyAccessRequests": [("userId", 1), ("status", 1)],
     }.items():
         for field in fields:
