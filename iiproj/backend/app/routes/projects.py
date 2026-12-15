@@ -1,4 +1,4 @@
-from flask import Blueprint, g, jsonify
+from flask import Blueprint, current_app, g, jsonify
 from ..extensions import db
 from ..middleware.auth import require_auth
 from ..services.store import now, project_for_user, serialize
@@ -29,6 +29,7 @@ def create_project():
     ref = db.collection("projects").document()
     project = {"ownerId": g.user["uid"], "studentId": g.user["uid"], "facultyId": None, "title": title, "idea": idea, "domain": str(data.get("domain", ""))[:100], "status": "submitted", "planningStatus": "pending", "overallProgress": 0, "health": "On Track", "createdAt": now(), "updatedAt": now()}
     ref.set(project)
+    current_app.logger.info("Project created project_id=%s; blueprint generation will start when the workspace opens.", ref.id)
     return jsonify({"project": {**project, "id": ref.id}}), 201
 
 

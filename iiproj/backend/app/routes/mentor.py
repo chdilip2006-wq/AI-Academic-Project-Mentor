@@ -1,4 +1,4 @@
-from flask import Blueprint, current_app, g, jsonify
+from flask import Blueprint, current_app, g, jsonify, request
 import re
 from ..agents.groq import generate_json, friendly_failure
 from ..extensions import db
@@ -8,11 +8,11 @@ from ..services.store import now, project_for_user, serialize
 from ..utils.validation import json_body, required_text
 from ..services.health import refresh_project_health
 from ..services.storage import store_content
-from ..services.document_formatting import professionalize_document, professionalize_progress_report
+from ..services.document_formatting import professionalize_document
 
 bp = Blueprint("mentor", __name__)
 
-ACTION_TYPES = {"update_project", "update_milestone", "record_progress", "generate_document", "save_document", "create_project"}
+ACTION_TYPES = {"update_project", "update_milestone", "record_progress", "generate_document", "save_document", "create_project", "complete_milestone_and_save_report", "save_milestone_report"}
 DOCUMENT_TYPES = {"synopsis", "problem-statement", "objectives", "literature-review-outline", "methodology", "system-requirements", "progress-report", "final-report-outline"}
 
 
@@ -97,34 +97,133 @@ def _mentor_conversation_context(item):
     return {"role": _clip(item.get("role"), 20), "content": _clip(item.get("content"), 700), "suggestedNextSteps": _clip_items(item.get("suggestedNextSteps"), 3, 120)}
 
 
-def _requested_document_save(message):
-    text = message.lower()
-    return bool(re.search(r"\b(save\w*|add\w*|store\w*|attach\w*|put)\b", text) and re.search(r"\b(document|documents|report)\b", text))
-
-
-def _recent_report_source(messages):
-    candidates = []
-    for item in messages:
-        content = item.get("content") if item.get("role") == "assistant" else None
-        if not isinstance(content, str) or len(content.strip()) < 180:
+def _milestone_order_from_request(message, previous_messages):
+    match = re.search(r"\bmilestone\s*(?:number\s*|no\.?\s*|#\s*)?(\d+)\b", message, re.I)
+    if match:
+        return int(match.group(1))
+    for item in reversed(previous_messages):
+        if item.get("role") != "user":
             continue
-        normalized = content.strip()
-        first_part = normalized[:450].lower()
-        score = min(len(normalized) // 900, 3)
-        score += 4 if "report" in first_part else 0
-        score += 2 if "completed tasks" in normalized.lower() else 0
-        score += 2 if "deliverables" in normalized.lower() else 0
-        score += 1 if re.search(r"(?m)^\s*(?:[-*]|\d+\.)\s+", normalized) else 0
-        score -= 2 if "progress log" in first_part else 0
-        candidates.append((score, normalized[-12000:]))
-    return max(candidates, default=(0, ""), key=lambda candidate: candidate[0])[1]
+        match = re.search(r"\bmilestone\s*(?:number\s*|no\.?\s*|#\s*)?(\d+)\b", str(item.get("content", "")), re.I)
+        if match:
+            return int(match.group(1))
+    return None
+
+
+def _requests_milestone_completion(message):
+    text = message.lower()
+    return bool(re.search(r"\b(complet\w*|finish\w*|done|wrapped\s+up|achiev\w*)\b", text))
+
+
+def _requests_milestone_update(message):
+    text = message.lower()
+    return _requests_milestone_completion(text) or bool(re.search(r"\b(update|mark|set)\b.{0,35}\b(progress|status)\b", text))
+
+
+def _requests_report(message):
+    text = message.lower()
+    asks_for_report = bool(re.search(r"\b(report|document|documentation)\b", text) and re.search(r"\b(generate|prepar\w*|creat\w*|write|save|add|store|document|report)\b", text))
+    asks_to_save = bool(re.search(r"\b(save|add|store|put)\b", text) and re.search(r"\b(saved\s+documents|documents|files|report)\b", text))
+    return asks_for_report or asks_to_save
+
+
+def _current_message_requests_action(message):
+    text = message.strip().lower()
+    if not text or re.match(r"^(what|why|when|where|who|how|hello|hi|hey|thanks|thank you|explain|tell me)\b", text):
+        return False
+    has_action_verb = bool(re.search(r"\b(update|mark|set|complete|finish|save|generate|prepare|create|record|log|change|edit)\w*\b", text))
+    has_project_target = bool(re.search(r"\b(project|milestone|progress|document|documents|report|blueprint|title|description)\b", text))
+    return has_action_verb and has_project_target
+
+
+def _is_greeting(message):
+    return bool(re.match(r"^(hello|hi|hey|good morning|good afternoon|good evening)[!. ]*$", message.strip().lower()))
+
+
+def _session_title(text):
+    title = re.sub(r"\s+", " ", str(text or "")).strip()
+    return title[:57].rstrip() + ("..." if len(title) > 60 else "") if title else "New chat"
+
+
+def _migrate_legacy_messages(project_id, owner_id):
+    docs = list(db.collection("mentorChats").where("projectId", "==", project_id).where("ownerId", "==", owner_id).stream())
+    legacy = [doc for doc in docs if not (doc.to_dict() or {}).get("sessionId")]
+    if not legacy:
+        return
+    legacy.sort(key=lambda doc: str((doc.to_dict() or {}).get("createdAt", "")))
+    messages = [doc.to_dict() or {} for doc in legacy]
+    first_user = next((item.get("content", "") for item in messages if item.get("role") == "user"), "Previous conversation")
+    session_id = f"legacy-{project_id}"
+    ref = db.collection("mentorSessions").document(session_id)
+    existing = ref.get()
+    if not existing.exists:
+        created_at = messages[0].get("createdAt") or now()
+        last_message_at = messages[-1].get("createdAt") or now()
+        ref.set({"projectId": project_id, "ownerId": owner_id, "title": _session_title(first_user), "createdAt": created_at, "updatedAt": last_message_at, "lastMessageAt": last_message_at})
+    for doc in legacy:
+        db.collection("mentorChats").document(doc.id).update({"sessionId": session_id})
+
+
+def _owned_session(project_id, session_id, owner_id):
+    ref = db.collection("mentorSessions").document(session_id)
+    snap = ref.get()
+    session = snap.to_dict() if snap.exists else {}
+    if session.get("projectId") != project_id or session.get("ownerId") != owner_id:
+        return None, None
+    return ref, session
+
+
+def _latest_or_new_session(project_id, owner_id):
+    sessions = list(db.collection("mentorSessions").where("projectId", "==", project_id).where("ownerId", "==", owner_id).stream())
+    if sessions:
+        sessions.sort(key=lambda item: str((item.to_dict() or {}).get("updatedAt", "")), reverse=True)
+        return db.collection("mentorSessions").document(sessions[0].id), sessions[0].to_dict() or {}
+    ref = db.collection("mentorSessions").document()
+    timestamp = now()
+    record = {"projectId": project_id, "ownerId": owner_id, "title": "New chat", "createdAt": timestamp, "updatedAt": timestamp, "lastMessageAt": timestamp}
+    ref.set(record)
+    return ref, record
+
+
+@bp.get("/projects/<project_id>/chat/sessions")
+@require_auth("student")
+def list_sessions(project_id):
+    project_for_user(project_id, g.user, write=True)
+    _migrate_legacy_messages(project_id, g.user["uid"])
+    docs = db.collection("mentorSessions").where("projectId", "==", project_id).where("ownerId", "==", g.user["uid"]).stream()
+    sessions = sorted([serialize(doc) for doc in docs], key=lambda item: str(item.get("updatedAt", "")), reverse=True)
+    return jsonify({"sessions": sessions})
+
+
+@bp.post("/projects/<project_id>/chat/sessions")
+@require_auth("student")
+def create_session(project_id):
+    project_for_user(project_id, g.user, write=True)
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        data = {}
+    title = _session_title(data.get("title", "New chat"))
+    ref = db.collection("mentorSessions").document()
+    timestamp = now()
+    record = {"projectId": project_id, "ownerId": g.user["uid"], "title": title, "createdAt": timestamp, "updatedAt": timestamp, "lastMessageAt": timestamp}
+    ref.set(record)
+    return jsonify({"session": {**record, "id": ref.id}}), 201
 
 
 @bp.get("/projects/<project_id>/chat")
 @require_auth("student")
 def history(project_id):
     project_for_user(project_id, g.user, write=True)
-    docs = db.collection("mentorChats").where("projectId", "==", project_id).where("ownerId", "==", g.user["uid"]).stream()
+    session_id = request.args.get("sessionId")
+    if session_id:
+        session_ref, _ = _owned_session(project_id, session_id, g.user["uid"])
+        if not session_ref:
+            return jsonify({"error": "Mentor conversation not found."}), 404
+    else:
+        _migrate_legacy_messages(project_id, g.user["uid"])
+        session_ref, _ = _latest_or_new_session(project_id, g.user["uid"])
+        session_id = session_ref.id
+    docs = db.collection("mentorChats").where("projectId", "==", project_id).where("ownerId", "==", g.user["uid"]).where("sessionId", "==", session_id).stream()
     return jsonify({"messages": sorted([serialize(d) for d in docs], key=lambda x: str(x.get("createdAt", "")))})
 
 
@@ -135,7 +234,16 @@ def chat(project_id):
     _, project = project_for_user(project_id, g.user, write=True)
     data = json_body(["message"])
     prompt = required_text(data, "message", 4000)
-    recent = list(db.collection("mentorChats").where("projectId", "==", project_id).where("ownerId", "==", g.user["uid"]).stream())
+    session_id = data.get("sessionId")
+    if session_id:
+        session_ref, session = _owned_session(project_id, session_id, g.user["uid"])
+        if not session_ref:
+            return jsonify({"error": "Mentor conversation not found."}), 404
+    else:
+        _migrate_legacy_messages(project_id, g.user["uid"])
+        session_ref, session = _latest_or_new_session(project_id, g.user["uid"])
+        session_id = session_ref.id
+    recent = list(db.collection("mentorChats").where("projectId", "==", project_id).where("ownerId", "==", g.user["uid"]).where("sessionId", "==", session_id).stream())
     profile_snap = db.collection("studentProfiles").document(g.user["uid"]).get()
     progress = list(db.collection("progressUpdates").where("projectId", "==", project_id).stream())
     milestones = list(db.collection("milestones").where("projectId", "==", project_id).stream())
@@ -146,34 +254,77 @@ def chat(project_id):
         milestones.sort(key=lambda item: int((item.to_dict() or {}).get("order", 0) or 0))
         profile = profile_snap.to_dict() if profile_snap.exists else {}
         response = generate_json(
-            "You are a supportive academic project mentor and assistant. Answer the latest question. For simple unrelated questions, answer briefly and invite the student back to the project. Personalize using supplied profile details: if asked the student's name, use profile.name; discuss listed skills, demonstrated strengths, and developing areas tactfully and as assessment signals, not fixed judgments. Never say profile information is unavailable when it is present in the supplied context. If a profile detail is absent, say it is not listed rather than guessing. Use supplied current records as authoritative; never invent progress, results, schedule, technologies, or citations. Distinguish document saving from progress tracking: if the user asks to save/add/store a report or document in Saved Documents, use save_document; never use record_progress for that request. Use record_progress only when they ask to log project work/progress. If the student explicitly asks you to perform a change, prepare a structured action proposal instead of claiming it is done. Never propose a write action unless the user clearly requested it; ask a clarifying question in answer when details are missing. Allowed action types and exact payloads: update_project {title?,idea?}; update_milestone {milestoneOrder, status?,progress?,description?,completedTasks?,challenges?}; record_progress {summary,completedTasks?,challenges?,week?}; generate_document {type}; save_document {title,content,type}; create_project {title,idea,domain?}. For document type use one of synopsis, problem-statement, objectives, literature-review-outline, methodology, system-requirements, progress-report, final-report-outline. For save_document, save the requested report content to the document library. For update_milestone use an order from supplied milestones and status Not Started, In Progress, Completed, or Delayed. Return JSON with answer, suggestedNextSteps array, and action (null or {type,payload}). The action is only a proposal and will require student confirmation.",
+            "You are a supportive academic project mentor and assistant. Match the answer length to the user's question and answer its main point first. For a simple factual or unrelated question, use one or two short sentences (usually under 35 words); do not add a project lecture, recap, headings, or an action plan. For a complex question, give only the detail needed to answer it, and go longer when the user asks for detail. Keep voice replies natural and easy to say aloud. Include suggestedNextSteps only when they directly help with the request; otherwise return an empty array. Answer only the latest user message; use earlier messages to resolve references such as 'that milestone' but never repeat or execute an earlier request unless the current message asks for it. A greeting gets a greeting, not an old action proposal. For unclear or garbled questions, ask one short clarifying question; never invent project facts or return an empty answer. Personalize using supplied profile details. Use supplied current project, milestone, and progress records as authoritative; never invent milestone deliverables, progress, results, schedule, technologies, or citations. A request to update a named milestone's progress must target that exact milestone order, not a generic progress log. A report/document request must create content from the supplied project and the exact named milestone; never reuse a report from conversation history as the report being requested. Saving a document and recording progress are separate operations. If asked to complete a milestone and prepare/save its report, propose the combined complete_milestone_and_save_report action. Do not claim an operation succeeded before confirmation. If the target milestone is not in the supplied records, ask a brief clarification and do not propose a write. Allowed actions: update_project {title?,idea?}; update_milestone {milestoneOrder,status?,progress?,description?,completedTasks?,challenges?}; record_progress {summary,completedTasks?,challenges?,week?}; generate_document {type}; save_document {title,content,type}; create_project {title,idea,domain?}; complete_milestone_and_save_report {milestoneOrder}. For milestone completion set status Completed and progress 100 only when the user explicitly says it is completed. Return JSON with answer, suggestedNextSteps array, and action (null or {type,payload}).",
             {"question": prompt, "profile": _mentor_profile_context(profile, g.user.get("name")), "project": _mentor_project_context(project), "milestones": [_mentor_milestone_context(item) for item in milestones[:8]], "progress": [_mentor_progress_context(item) for item in progress[-6:]], "conversation": [_mentor_conversation_context(item) for item in recent_context[-6:]]},
             retries=1,
             usage_context={"projectId": project_id, "ownerId": project.get("ownerId"), "agent": "mentor"},
         )
     except Exception as error:
         current_app.logger.exception("Project mentor AI call failed project_id=%s error_type=%s.", project_id, type(error).__name__)
-        return jsonify({"error": friendly_failure(error, "AI mentor")}), 503
-    if not isinstance(response, dict) or not isinstance(response.get("answer"), str) or not isinstance(response.get("suggestedNextSteps", []), list):
-        return jsonify({"error": "The AI mentor returned an invalid response. Please retry."}), 502
+        response = {"answer": "I’m having trouble processing that message right now. Please try rephrasing it, or ask me about a project milestone, your progress, or a document.", "suggestedNextSteps": [], "action": None}
+    if not isinstance(response, dict):
+        response = {}
+    if not isinstance(response.get("answer"), str) or not response.get("answer", "").strip():
+        response["answer"] = "I’m not sure I understood that. Could you rephrase it or tell me what you want to do with your project?"
+    if not isinstance(response.get("suggestedNextSteps"), list):
+        response["suggestedNextSteps"] = []
     action = response.get("action")
-    if _requested_document_save(prompt):
-        report_content = _recent_report_source(recent_context)
-        if report_content:
-            report_title, report_content = professionalize_progress_report(report_content)
-            action = {"type": "save_document", "payload": {"title": report_title, "content": report_content, "type": "progress-report"}}
-            response["answer"] = "I found the report in our chat. Confirm below and I’ll save it to this project’s Saved Documents."
-            response["suggestedNextSteps"] = []
+    requested_order = _milestone_order_from_request(prompt, recent_context)
+    asks_milestone_update = requested_order is not None and _requests_milestone_update(prompt)
+    reports_completion = _requests_milestone_completion(prompt)
+    asks_report = requested_order is not None and _requests_report(prompt)
+    target_milestone = next((item.to_dict() or {} for item in milestones if int((item.to_dict() or {}).get("order", 0) or 0) == requested_order), None) if requested_order is not None else None
+    if (asks_milestone_update or asks_report) and target_milestone is None:
+        response["answer"] = f"I can’t find Milestone {requested_order} in this project’s current plan. Please check the milestone number, and I’ll use the project’s actual milestone details."
+        response["suggestedNextSteps"] = []
+        action = None
+    elif asks_milestone_update and asks_report and reports_completion:
+        action = {"type": "complete_milestone_and_save_report", "payload": {"milestoneOrder": requested_order}}
+        response["answer"] = f"I’ll update Milestone {requested_order} to Completed, record your reported completion, and prepare a report from that milestone’s actual project details. Please confirm to apply and save it."
+        response["suggestedNextSteps"] = []
+    elif asks_milestone_update:
+        progress_match = re.search(r"\b(\d{1,3})\s*(?:%|percent)\b", prompt, re.I)
+        if reports_completion:
+            milestone_changes = {"status": "Completed", "progress": 100}
+            response["answer"] = f"I’ll mark Milestone {requested_order} as Completed (100%) based on your update. Please confirm to apply it."
+        elif progress_match and 0 <= int(progress_match.group(1)) <= 100:
+            milestone_changes = {"progress": int(progress_match.group(1))}
+            response["answer"] = f"I’ll update Milestone {requested_order} to {milestone_changes['progress']}% progress. Please confirm to apply it."
+        else:
+            milestone_changes = None
+            response["answer"] = f"What progress percentage or status should I set for Milestone {requested_order}?"
+        action = {"type": "update_milestone", "payload": {"milestoneOrder": requested_order, **milestone_changes}} if milestone_changes else None
+        response["suggestedNextSteps"] = []
+    elif asks_report:
+        action = {"type": "save_milestone_report", "payload": {"milestoneOrder": requested_order}}
+        response["answer"] = f"I’ll prepare a report using Milestone {requested_order} and this project’s actual records, then save it to Saved Documents. Please confirm."
+        response["suggestedNextSteps"] = []
     if action is not None and (not isinstance(action, dict) or action.get("type") not in ACTION_TYPES or not isinstance(action.get("payload"), dict)):
         action = None
+    # The model sees prior conversation for continuity, but historical requests
+    # must never create a fresh write proposal for a greeting or unrelated turn.
+    if action is not None and not _current_message_requests_action(prompt):
+        action = None
+        response["answer"] = "Hello! What would you like help with on this project?" if _is_greeting(prompt) else "I can help with project questions, milestones, progress, and documents. What would you like to work on?"
+        response["suggestedNextSteps"] = []
+    if _is_greeting(prompt):
+        action = None
+        response["answer"] = "Hello! What would you like help with on this project?"
+        response["suggestedNextSteps"] = []
     timestamp = now()
     user_ref, ai_ref = db.collection("mentorChats").document(), db.collection("mentorChats").document()
-    user_ref.set({"projectId": project_id, "ownerId": g.user["uid"], "role": "user", "content": prompt, "createdAt": timestamp})
-    saved = {"projectId": project_id, "ownerId": g.user["uid"], "role": "assistant", "content": response.get("answer", ""), "suggestedNextSteps": response.get("suggestedNextSteps", []), "createdAt": timestamp}
+    user_ref.set({"projectId": project_id, "ownerId": g.user["uid"], "sessionId": session_id, "role": "user", "content": prompt, "createdAt": timestamp})
+    saved = {"projectId": project_id, "ownerId": g.user["uid"], "sessionId": session_id, "role": "assistant", "content": response.get("answer", ""), "suggestedNextSteps": response.get("suggestedNextSteps", []), "createdAt": timestamp}
     if action:
         saved.update({"action": action, "actionStatus": "pending"})
     ai_ref.set(saved)
-    return jsonify({"reply": {"id": ai_ref.id, "role": "assistant", **response, **({"actionStatus": "pending"} if action else {}), "createdAt": timestamp.isoformat()}})
+    title = session.get("title", "New chat")
+    changes = {"updatedAt": timestamp, "lastMessageAt": timestamp}
+    if title == "New chat":
+        changes["title"] = _session_title(prompt)
+    session_ref.update(changes)
+    updated_session = {**session, **changes, "id": session_id, "updatedAt": timestamp.isoformat()}
+    return jsonify({"sessionId": session_id, "session": updated_session, "reply": {"id": ai_ref.id, "role": "assistant", **response, **({"actionStatus": "pending"} if action else {}), "createdAt": timestamp.isoformat()}})
 
 
 def _action_error(message, status=400):
@@ -218,6 +369,47 @@ def confirm_action(project_id, message_id):
         new_ref = db.collection("projects").document(); timestamp = now()
         created = {"ownerId": g.user["uid"], "studentId": g.user["uid"], "facultyId": None, "title": title.strip(), "idea": idea.strip(), "domain": str(payload.get("domain", ""))[:100], "status": "submitted", "planningStatus": "pending", "overallProgress": 0, "health": "On Track", "createdAt": timestamp, "updatedAt": timestamp}
         new_ref.set(created); result = {"message": "Project created. Open it to generate the blueprint.", "project": {**created, "id": new_ref.id}}
+    elif kind in {"complete_milestone_and_save_report", "save_milestone_report"}:
+        try:
+            order = int(payload.get("milestoneOrder"))
+        except (ValueError, TypeError):
+            ref.update({"actionStatus": "pending"})
+            return _action_error("The proposed milestone is invalid.")
+        milestone_docs = list(db.collection("milestones").where("projectId", "==", project_id).stream())
+        target = next((item for item in milestone_docs if int((item.to_dict() or {}).get("order", 0) or 0) == order), None)
+        if not target:
+            ref.update({"actionStatus": "pending"})
+            return _action_error("The proposed milestone was not found.", 404)
+        milestone = target.to_dict() or {}
+        updates = list(db.collection("progressUpdates").where("projectId", "==", project_id).stream())
+        progress_context = [_mentor_progress_context(item) for item in updates[-12:]]
+        try:
+            generated = generate_json(
+                "Write a professional academic milestone progress report in Markdown. Base it only on the supplied project, exact milestone, existing progress records, and the explicit fact that the student reports completion when reportMode is completion. Use a clear title and sections for project context, milestone objective, recorded work/deliverables, status, and notes. Do not copy other milestone details or infer tasks as completed from planned tasks. If no completed work is recorded, state that completion was reported by the student and list planned deliverables as planned, not completed. Do not invent facts, results, dates, technologies, or citations; mark missing information [Not provided]. Return JSON with title and content.",
+                {"reportMode": "completion" if kind == "complete_milestone_and_save_report" else "status report", "project": _mentor_project_context(project), "milestone": _mentor_milestone_context(target), "existingProgressRecords": progress_context},
+                usage_context={"projectId": project_id, "ownerId": project.get("ownerId"), "agent": "document_generator"},
+            )
+            content = generated.get("content") if isinstance(generated, dict) else None
+            if not isinstance(content, str) or not content.strip():
+                raise ValueError("The report generator returned empty content.")
+            title = str(generated.get("title") or f"Milestone {order} Progress Report")
+            title, content = professionalize_document(title, content, "progress-report")
+            stored = store_content(f"milestone-{order}-progress-report.md", content.encode("utf-8"), "text/markdown; charset=utf-8")
+        except Exception as error:
+            ref.update({"actionStatus": "pending"})
+            current_app.logger.exception("Milestone report generation failed project_id=%s milestone=%s.", project_id, order)
+            return jsonify({"error": friendly_failure(error, "milestone report generator")}), 503
+        document_ref = db.collection("generatedDocuments").document()
+        document_record = {"projectId": project_id, "ownerId": g.user["uid"], "type": "progress-report", "title": title, **stored, "createdAt": now()}
+        if kind == "complete_milestone_and_save_report":
+            db.collection("milestones").document(target.id).update({"status": "Completed", "progress": 100, "updatedAt": now()})
+            progress_ref = db.collection("progressUpdates").document()
+            progress_record = {"projectId": project_id, "ownerId": g.user["uid"], "summary": f"Student reported completion of Milestone {order}: {milestone.get('title', 'Untitled milestone')}.", "completedTasks": milestone.get("completedTasks", []), "challenges": milestone.get("challenges", ""), "week": milestone.get("week"), "createdAt": now()}
+            progress_ref.set(progress_record)
+            result["progressUpdate"] = {**progress_record, "id": progress_ref.id}
+            result["projectHealth"] = refresh_project_health(project_id)
+        document_ref.set(document_record)
+        result.update({"message": f"Milestone {order} report saved to Saved Documents." if kind == "save_milestone_report" else f"Milestone {order} marked completed and its report saved to Saved Documents.", "document": {"id": document_ref.id, "title": title, "type": "progress-report", "preview": content}})
     elif kind == "update_milestone":
         try: order = int(payload.get("milestoneOrder"))
         except (ValueError, TypeError): return _action_error("The proposed milestone is invalid.")
