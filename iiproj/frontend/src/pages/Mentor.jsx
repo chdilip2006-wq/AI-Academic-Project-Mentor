@@ -1,5 +1,5 @@
 import { Component, useEffect, useRef, useState } from 'react'
-import { ArrowLeft, ArrowUp, Bot, Check, FileText, Menu, Mic, MicOff, Plus, Sparkles, UserRound, X } from 'lucide-react'
+import { ArrowLeft, ArrowUp, Bot, Check, FileText, Menu, Mic, MicOff, Paperclip, Plus, Sparkles, UserRound, X } from 'lucide-react'
 import { Link, useParams } from 'react-router-dom'
 import { api, json } from '../services/api'
 
@@ -59,6 +59,10 @@ function MentorPage() {
   const [voiceMode, setVoiceMode] = useState(false)
   const [listening, setListening] = useState(false)
   const [speaking, setSpeaking] = useState(false)
+  const [projectFiles, setProjectFiles] = useState([])
+  const [attachedFiles, setAttachedFiles] = useState([])
+  const [uploadingFiles, setUploadingFiles] = useState(false)
+  const fileInputRef = useRef(null)
   const end = useRef(null)
   const recognitionRef = useRef(null)
   const voiceModeRef = useRef(false)
@@ -74,7 +78,7 @@ function MentorPage() {
       try {
         setSessionId('')
         currentSessionRef.current = ''
-        const [sessionData, projectData] = await Promise.all([api(`/projects/${id}/chat/sessions`), api(`/projects/${id}`)])
+        const [sessionData, projectData, documentData] = await Promise.all([api(`/projects/${id}/chat/sessions`), api(`/projects/${id}`), api(`/projects/${id}/documents`).catch(() => ({ documents: [] }))])
         if (!active) return
         let available = Array.isArray(sessionData.sessions) ? sessionData.sessions.filter(item => item && typeof item.id === 'string') : []
         if (!available.length) {
@@ -85,6 +89,7 @@ function MentorPage() {
           sessionProjectRef.current = id
           currentSessionRef.current = available[0].id
           setProject(projectData.project)
+          setProjectFiles((documentData.documents || []).filter(item => item.type === 'supporting-file'))
           setSessions(available)
           setSessionId(available[0].id)
         }
@@ -193,7 +198,7 @@ function MentorPage() {
     return true
   }
 
-  async function sendMessage(rawText, speakReply = false) {
+  async function sendMessage(rawText, speakReply = false, fileIds = attachedFiles.map(file => file.id)) {
     const question = rawText.trim()
     if (!question || busyRef.current || !sessionId) return
     const requestSessionId = sessionId
@@ -217,8 +222,10 @@ function MentorPage() {
     busyRef.current = true; setBusy(true)
     let responseSpoken = false
     try {
-      const result = await api(`/projects/${id}/chat`, json('POST', { message: question, sessionId: requestSessionId }))
-      if (currentSessionRef.current === requestSessionId) setMessages(m => [...m.filter(x => !x.local), { role: 'user', content: question }, result.reply])
+      const usedAttachments = attachedFiles.filter(file => fileIds.includes(file.id)).map(file => ({ id: file.id, filename: file.filename, extractionStatus: file.extractionStatus }))
+      const result = await api(`/projects/${id}/chat`, json('POST', { message: question, sessionId: requestSessionId, fileIds }))
+      if (currentSessionRef.current === requestSessionId) setMessages(m => [...m.filter(x => !x.local), { role: 'user', content: question, attachments: usedAttachments }, result.reply])
+      setAttachedFiles(items => items.filter(file => !fileIds.includes(file.id)))
       if (result.session) setSessions(items => [result.session, ...items.filter(item => item.id !== result.session.id)].sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''))))
       const replyText = result.reply?.content || result.reply?.answer
       if ((speakReply || voiceModeRef.current) && replyText) responseSpoken = speakMentorReply(replyText)
@@ -238,6 +245,24 @@ function MentorPage() {
     e.preventDefault()
     if (!input.trim()) return
     sendMessage(input, voiceModeRef.current)
+  }
+
+  async function uploadFiles(event) {
+    const selected = Array.from(event.target.files || [])
+    event.target.value = ''
+    if (!selected.length) return
+    setUploadingFiles(true); setError('')
+    try {
+      const results = await Promise.all(selected.map(async file => {
+        const form = new FormData(); form.append('file', file)
+        const result = await api(`/projects/${id}/files`, { method: 'POST', body: form })
+        return result.document
+      }))
+      setProjectFiles(current => [...results, ...current])
+      setAttachedFiles(current => [...current, ...results].slice(0, 5))
+      if (results.length + attachedFiles.length > 5) setNotice('Only five files can be attached to one message. Extra uploads remain available in project documents.')
+    } catch (e) { setError(e.message) }
+    finally { setUploadingFiles(false) }
   }
 
   async function createNewChat() {
@@ -284,7 +309,7 @@ function MentorPage() {
       <div className="chat-context"><b>Project context</b><span>{renderMentorText(project?.title || 'Loading project…')}</span><small>{project?.blueprint ? 'Blueprint · milestones · your progress' : 'Generate a blueprint to get more tailored guidance'}</small></div>
       <div className="chat-stream">
         {messages.length === 0 && <div className="mentor-welcome"><div className="welcome-bot"><Bot size={22}/></div><h3>What are you working through?</h3><p>Ask about a technical decision, your next milestone, or a challenge. I’ll use your project context and can prepare changes for your approval.</p><div className="prompt-suggestions">{['Help me plan the first step', 'How can I keep my scope manageable?', 'What should I focus on this week?'].map(t => <button key={t} onClick={() => setInput(t)}>{t}<ArrowUp size={13}/></button>)}</div></div>}
-        {messages.map((m, i) => <div className={`chat-message ${m.role === 'user' ? 'from-user' : 'from-ai'}`} key={m.id || i}><div className="chat-avatar">{m.role === 'user' ? <UserRound size={15}/> : <Bot size={15}/>}</div><div className="chat-bubble"><span className="chat-author">{m.role === 'user' ? 'You' : 'Project mentor'}</span><p>{renderMentorText(m.content || m.answer)}</p>
+        {messages.map((m, i) => <div className={`chat-message ${m.role === 'user' ? 'from-user' : 'from-ai'}`} key={m.id || i}><div className="chat-avatar">{m.role === 'user' ? <UserRound size={15}/> : <Bot size={15}/>}</div><div className="chat-bubble"><span className="chat-author">{m.role === 'user' ? 'You' : 'Project mentor'}</span><p>{renderMentorText(m.content || m.answer)}</p>{Array.isArray(m.attachments) && m.attachments.length > 0 && <div className="mentor-message-files">{m.attachments.map(file => <span key={file.id}><FileText size={12}/>{file.filename}</span>)}</div>}
           {Array.isArray(m.suggestedNextSteps) && m.suggestedNextSteps.length > 0 && <div className="next-steps"><b>Possible next steps</b><ul>{m.suggestedNextSteps.map((step, j) => <li key={j}>{renderMentorText(step)}</li>)}</ul></div>}
           {m.action && <div className="mentor-action-card"><div className="mentor-action-heading"><FileText size={16}/><b>Action for your approval</b></div><p>{describeAction(m.action)}</p>{m.actionStatus === 'pending' ? <div className="mentor-action-buttons"><button className="button button-primary" disabled={!!workingId} onClick={() => handleAction(m, 'confirm')}><Check size={15}/>{workingId === m.id ? 'Applying…' : 'Confirm'}</button><button className="button button-light" disabled={!!workingId} onClick={() => handleAction(m, 'cancel')}><X size={15}/>Cancel</button></div> : <small className="muted">{m.actionStatus === 'completed' ? (m.actionResult?.message || 'Completed') : m.actionStatus === 'cancelled' ? 'Cancelled' : m.actionStatus === 'processing' ? 'Action is being applied…' : m.actionStatus}</small>}{m.action.type === 'save_document' && m.actionStatus === 'completed' && <Link className="text-link" to={`/projects/${id}/documents`}>Open Saved Documents</Link>}{m.actionResult?.project?.id && m.actionResult.project.id !== id && <Link className="text-link" to={`/projects/${m.actionResult.project.id}`}>Open created project</Link>}</div>}
         </div></div>)}
@@ -292,7 +317,7 @@ function MentorPage() {
       </div>
       {error && <div className="alert alert-error chat-error">{error}</div>}{notice && <div className="alert alert-success chat-error">{notice}</div>}
       {voiceMode && <div className="mentor-voice-status" role="status">{listening ? 'Listening… speak your question.' : speaking ? 'Speaking the reply… tap the microphone to stop and ask something.' : busy ? 'Preparing your reply…' : 'Voice chat is on. You can speak when the microphone is ready.'} Your spoken messages and mentor replies also appear in this chat.</div>}
-      <form className="chat-composer" onSubmit={send}><textarea value={input} onChange={e => setInput(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(e) } }} rows="1" placeholder="Ask about your project…" maxLength="4000"/><button type="button" className={`mentor-voice-button ${voiceMode ? 'active' : ''} ${speaking ? 'speaking' : ''}`} disabled={!voiceSupported} onClick={toggleVoice} aria-label={speaking ? 'Stop mentor speech and ask a question' : voiceMode ? 'Stop voice chat' : 'Start voice chat'} title={!voiceSupported ? 'Speech recognition is not supported in this browser' : speaking ? 'Tap to stop the reply and start listening' : voiceMode ? 'Stop voice chat' : 'Start voice chat'}>{speaking ? <Mic size={17}/> : voiceMode ? <MicOff size={17}/> : <Mic size={17}/>}</button><button disabled={busy || !sessionId || !input.trim()} aria-label="Send message"><ArrowUp size={18}/></button><small>Enter to send · Shift + Enter for a new line{voiceSupported ? (speaking ? ' · Tap the mic to interrupt and ask' : ' · Voice chat available') : ' · Voice input is not supported in this browser'}</small></form>
+      <form className="chat-composer" onSubmit={send}><div className="mentor-attachment-row">{attachedFiles.map(file => <span className="mentor-attachment-chip" key={file.id}><FileText size={12}/>{file.filename}<button type="button" aria-label={`Remove ${file.filename}`} onClick={() => setAttachedFiles(items => items.filter(item => item.id !== file.id))}><X size={12}/></button></span>)}{projectFiles.some(file => !attachedFiles.some(item => item.id === file.id)) && <select className="mentor-file-select" value="" disabled={attachedFiles.length >= 5} onChange={event => { const file = projectFiles.find(item => item.id === event.target.value); if (file) setAttachedFiles(items => [...items, file]); event.target.value = '' }}><option value="">Attach a saved project file…</option>{projectFiles.filter(file => !attachedFiles.some(item => item.id === file.id)).map(file => <option key={file.id} value={file.id}>{file.filename}</option>)}</select>}</div><textarea value={input} onChange={e => setInput(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(e) } }} rows="1" placeholder="Ask about your project…" maxLength="4000"/><input ref={fileInputRef} type="file" multiple hidden onChange={uploadFiles}/><button type="button" className="mentor-attach-button" disabled={uploadingFiles || attachedFiles.length >= 5} onClick={() => fileInputRef.current?.click()} aria-label="Attach project files" title="Attach up to five project files">{uploadingFiles ? <span className="spinner"/> : <Paperclip size={17}/>}</button><button type="button" className={`mentor-voice-button ${voiceMode ? 'active' : ''} ${speaking ? 'speaking' : ''}`} disabled={!voiceSupported} onClick={toggleVoice} aria-label={speaking ? 'Stop mentor speech and ask a question' : voiceMode ? 'Stop voice chat' : 'Start voice chat'} title={!voiceSupported ? 'Speech recognition is not supported in this browser' : speaking ? 'Tap to stop the reply and start listening' : voiceMode ? 'Stop voice chat' : 'Start voice chat'}>{speaking ? <Mic size={17}/> : voiceMode ? <MicOff size={17}/> : <Mic size={17}/>}</button><button disabled={busy || !sessionId || (!input.trim() && !attachedFiles.length)} aria-label="Send message"><ArrowUp size={18}/></button><small>Enter to send · Shift + Enter for a new line{voiceSupported ? (speaking ? ' · Tap the mic to interrupt and ask' : ' · Voice chat available') : ' · Voice input is not supported in this browser'}{projectFiles.length > 0 ? ` · ${projectFiles.length} project file${projectFiles.length === 1 ? '' : 's'} available` : ''}</small></form>
     </section>
   </div>
 }

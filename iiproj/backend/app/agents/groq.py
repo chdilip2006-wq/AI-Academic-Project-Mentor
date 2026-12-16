@@ -169,12 +169,22 @@ def generate_json(system_prompt, payload, retries=0, usage_context=None):
     api_key = current_app.config.get("GROQ_API_KEY")
     if not api_key:
         raise RuntimeError("Groq is not configured. Add GROQ_API_KEY to backend/.env and retry.")
-    model = current_app.config.get("GROQ_MODEL", "openai/gpt-oss-20b")
+    vision_images = payload.get("_visionImages", []) if isinstance(payload, dict) else []
+    if not isinstance(vision_images, list) or len(vision_images) > 3:
+        raise ValueError("A mentor request can analyze up to three images at once.")
+    model = current_app.config.get("GROQ_VISION_MODEL", "qwen/qwen3.8-27b") if vision_images else current_app.config.get("GROQ_MODEL", "openai/gpt-oss-20b")
     timeout_ms = current_app.config.get("AI_DEFAULT_TIMEOUT_MS", 60000)
     output_tokens = current_app.config.get("AI_DEFAULT_MAX_OUTPUT_TOKENS", 4096)
+    user_content = [{"type": "text", "text": "Input context:\n" + json.dumps({key: value for key, value in payload.items() if key != "_visionImages"}, ensure_ascii=False, default=str)}]
+    for image in vision_images:
+        mime = image.get("mimeType", "image/jpeg")
+        encoded = image.get("base64", "")
+        if not isinstance(encoded, str) or not encoded:
+            continue
+        user_content.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}})
     messages = [
         {"role": "system", "content": system_prompt + "\n\nReturn only valid JSON."},
-        {"role": "user", "content": "Input context:\n" + json.dumps(payload, ensure_ascii=False, default=str)},
+        {"role": "user", "content": user_content if vision_images else user_content[0]["text"]},
     ]
     last_error = None
     for attempt in range(max(0, retries) + 1):

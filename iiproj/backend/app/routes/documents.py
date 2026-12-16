@@ -11,13 +11,14 @@ from ..services.store import now, project_for_user
 from ..utils.validation import json_body
 from ..services.storage import store_content, delete_stored_file, signed_download
 from ..services.document_formatting import professional_document_title, professionalize_document
+from ..services.file_extraction import extract_text
 
 bp = Blueprint("documents", __name__)
 DOCUMENT_TYPES = {"synopsis", "problem-statement", "objectives", "literature-review-outline", "methodology", "system-requirements", "progress-report", "final-report-outline"}
 
 
 def public_metadata(record, document_id):
-    return {key: record[key] for key in ("projectId", "type", "title", "filename", "contentType", "size", "createdAt") if key in record} | {"id": document_id}
+    return {key: record[key] for key in ("projectId", "type", "title", "filename", "contentType", "size", "createdAt", "extractionStatus") if key in record} | {"id": document_id}
 
 
 def _read_markdown_document(record):
@@ -268,9 +269,12 @@ def upload_project_file(project_id):
     project_for_user(project_id, g.user, write=True)
     uploaded = request.files.get("file")
     if not uploaded: return jsonify({"error": "Choose a file to upload."}), 400
-    try: stored = store_content(uploaded.filename or "upload", uploaded.read(), uploaded.mimetype or "application/octet-stream")
+    content = uploaded.read(10 * 1024 * 1024 + 1)
+    try:
+        stored = store_content(uploaded.filename or "upload", content, uploaded.mimetype or "application/octet-stream")
+        extracted, extraction_status = extract_text(uploaded.filename or "upload", content)
     except ValueError as error: return jsonify({"error": str(error)}), 400
-    record = {"projectId": project_id, "ownerId": g.user["uid"], "type": "supporting-file", **stored, "createdAt": now()}
+    record = {"projectId": project_id, "ownerId": g.user["uid"], "type": "supporting-file", "extractedText": extracted, "extractionStatus": extraction_status, **stored, "createdAt": now()}
     ref = db.collection("generatedDocuments").document(); ref.set(record)
     return jsonify({"document": public_metadata(record, ref.id)}), 201
 

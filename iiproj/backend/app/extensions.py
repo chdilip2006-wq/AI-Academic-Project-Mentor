@@ -43,6 +43,7 @@ def initialize_mongodb(config):
         "riskAssessments": [("projectId", 1)], "planSuggestions": [("projectId", 1)],
         "blueprintHistory": [("projectId", 1)], "mentorSessions": [("projectId", 1), ("ownerId", 1)],
         "facultyAccessRequests": [("userId", 1), ("status", 1)],
+        "weeklyCheckIns": [("projectId", 1), ("ownerId", 1), ("status", 1)],
     }.items():
         for field in fields:
             _database[collection].create_index([field])

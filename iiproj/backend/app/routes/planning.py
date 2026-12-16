@@ -8,6 +8,9 @@ from ..middleware.auth import require_auth
 from ..middleware.rate_limit import rate_limit
 from ..services.store import now, project_for_user, serialize
 from ..agents.groq import AGENT_NAMES, AgentRunError, latest_for_agent, generate_json, friendly_failure, planning_lock, run_planning
+from ..services import tracking as tracking_rules
+from ..services.checkin import current_week
+from .tracking import overview_for
 
 bp = Blueprint("planning", __name__)
 
@@ -165,13 +168,18 @@ def plan_history(project_id):
 @require_auth("student")
 def suggest_plan_adjustment(project_id):
     _, project = project_for_user(project_id, g.user, write=True)
-    updates = list(db.collection("progressUpdates").where("projectId", "==", project_id).stream())
+    overview = overview_for(project_id)
+    milestones = [serialize(item) for item in db.collection("milestones").where("projectId", "==", project_id).stream()]
+    updates = [serialize(item) for item in db.collection("progressUpdates").where("projectId", "==", project_id).stream()]
+    check_ins = [serialize(item) for item in db.collection("weeklyCheckIns").where("projectId", "==", project_id).stream()]
     try:
-        suggestion = generate_json("You are an academic planning mentor. Analyze the current plan and progress. Suggest adjustments to future milestones without changing past work. Return JSON with keys summary, proposedChanges (array of objects with milestoneOrder, reason, suggestedTasks, revisedDeliverables), tradeoffs.", {"blueprint": project.get("blueprint"), "progressUpdates": [u.to_dict() for u in updates]}, usage_context={"projectId": project_id, "ownerId": project.get("ownerId"), "agent": "plan_adjustment"})
+        suggestion = generate_json(tracking_rules.ADJUSTMENT_PROMPT, {"currentWeek": overview["week"], "milestones": milestones, "signals": overview["signals"], "progressUpdates": updates[-8:], "weeklyCheckIns": check_ins[-4:]}, usage_context={"projectId": project_id, "ownerId": project.get("ownerId"), "agent": "plan_adjustment"})
     except Exception as error:
         return jsonify({"error": friendly_failure(error, "plan adjustment service")}), 503
-    if not isinstance(suggestion, dict) or not isinstance(suggestion.get("summary"), str) or not isinstance(suggestion.get("proposedChanges"), list):
-        return jsonify({"error": "The plan adjustment agent returned an invalid response. Please retry."}), 502
+    try:
+        suggestion = tracking_rules.normalize_adjustment(suggestion, milestones, overview["week"])
+    except tracking_rules.InvalidAdjustment as error:
+        return jsonify({"error": f"The plan adjustment could not be validated: {error}"}), 502
     ref = db.collection("planSuggestions").document()
     ref.set({"projectId": project_id, "ownerId": g.user["uid"], "suggestion": suggestion, "status": "pending", "createdAt": now()})
     return jsonify({"suggestion": {**suggestion, "id": ref.id}}), 201
@@ -183,13 +191,17 @@ def apply_plan_adjustment(project_id, suggestion_id):
     project_for_user(project_id, g.user, write=True)
     suggestion_ref = db.collection("planSuggestions").document(suggestion_id)
     snap = suggestion_ref.get()
-    if not snap.exists or snap.to_dict().get("projectId") != project_id:
+    if not snap.exists or snap.to_dict().get("projectId") != project_id or snap.to_dict().get("ownerId") != g.user["uid"]:
         return jsonify({"error": "Plan suggestion not found."}), 404
     body = __import__("flask").request.get_json(silent=True) or {}
     if body.get("confirm") is not True:
         return jsonify({"error": "Confirm the changes before applying."}), 400
     suggestion_data = snap.to_dict().get("suggestion", {})
     applied = []
+    requested = body.get("milestoneOrders")
+    if requested is not None and (not isinstance(requested, list) or any(not isinstance(order, int) for order in requested)):
+        return jsonify({"error": "Choose valid milestone numbers to update."}), 400
+    selected = set(requested) if requested is not None else {change.get("milestoneOrder") for change in suggestion_data.get("proposedChanges", [])}
     for change in suggestion_data.get("proposedChanges", []):
         try:
             order = int(change.get("milestoneOrder"))
@@ -197,15 +209,25 @@ def apply_plan_adjustment(project_id, suggestion_id):
             continue
         milestone_docs = db.collection("milestones").where("projectId", "==", project_id).where("order", "==", order).limit(1).stream()
         milestone = next(iter(milestone_docs), None)
-        if not milestone or milestone.to_dict().get("status") == "Completed":
+        if order not in selected or not milestone or milestone.to_dict().get("status") == "Completed":
             continue
         milestone_ref = db.collection("milestones").document(milestone.id)
-        updates = {"updatedAt": now(), "lastPlanSuggestionId": suggestion_id}
-        if isinstance(change.get("suggestedTasks"), list):
-            updates["tasks"] = change["suggestedTasks"]
-        if isinstance(change.get("revisedDeliverables"), list):
-            updates["deliverables"] = change["revisedDeliverables"]
-        milestone_ref.update(updates)
+        updates = tracking_rules.adjustment_updates(milestone.to_dict(), change)
+        if not updates: continue
+        milestone_ref.update({**updates, "updatedAt": now(), "lastPlanSuggestionId": suggestion_id})
         applied.append(order)
     suggestion_ref.update({"status": "accepted", "acceptedAt": now(), "appliedMilestones": applied})
     return jsonify({"message": "The confirmed plan changes were applied to remaining milestones.", "appliedMilestones": applied, "suggestion": suggestion_data})
+
+
+@bp.post("/projects/<project_id>/plan-adjustments/<suggestion_id>/dismiss")
+@require_auth("student")
+def dismiss_plan_adjustment(project_id, suggestion_id):
+    project_for_user(project_id, g.user, write=True)
+    ref = db.collection("planSuggestions").document(suggestion_id)
+    snap = ref.get()
+    record = snap.to_dict() if snap.exists else {}
+    if record.get("projectId") != project_id or record.get("ownerId") != g.user["uid"]:
+        return jsonify({"error": "Plan suggestion not found."}), 404
+    if record.get("status") == "pending": ref.update({"status": "dismissed", "dismissedAt": now()})
+    return jsonify({"message": "Plan suggestion dismissed."})
