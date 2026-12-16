@@ -8,8 +8,10 @@ from .documents import bp as documents_bp
 from .faculty import bp as faculty_bp
 from .admin import bp as admin_bp
 from .risks import bp as risks_bp
+from .checkins import bp as checkins_bp
+from .tracking import bp as tracking_bp
 
 
 def register_routes(app):
-    for blueprint in (auth_bp, profile_bp, projects_bp, planning_bp, progress_bp, mentor_bp, documents_bp, faculty_bp, admin_bp, risks_bp):
+    for blueprint in (auth_bp, profile_bp, projects_bp, planning_bp, progress_bp, mentor_bp, documents_bp, faculty_bp, admin_bp, risks_bp, checkins_bp, tracking_bp):
         app.register_blueprint(blueprint, url_prefix="/api")

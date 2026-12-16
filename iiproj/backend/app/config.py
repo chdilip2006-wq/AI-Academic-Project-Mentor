@@ -13,6 +13,7 @@ class Config:
     MONGODB_DATABASE = os.getenv("MONGODB_DATABASE", "ai_academic_project_mentor")
     GROQ_API_KEY = os.getenv("GROQ_API_KEY")
     GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
+    GROQ_VISION_MODEL = os.getenv("GROQ_VISION_MODEL", "qwen/qwen3.8-27b")
     GROQ_BASE_URL = os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1").rstrip("/")
     AI_MOCK_MODE = os.getenv("AI_MOCK_MODE", "false").strip().lower() in ("1", "true", "yes", "on")
     AI_DEFAULT_TIMEOUT_MS = int(os.getenv("AI_DEFAULT_TIMEOUT_MS", "60000"))

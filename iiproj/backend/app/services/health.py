@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 from ..extensions import db
 from .store import now
+from .checkin import current_week
 
 
 def refresh_project_health(project_id):
@@ -39,11 +40,13 @@ def refresh_project_health(project_id):
     no_issue_values = {"none", "no", "n/a", "na", "no blockers", "no challenges"}
     reported_challenge = any(isinstance(item.get("challenges"), str) and item["challenges"].strip().lower() not in no_issue_values for item in reports)
     delayed = overdue or any(item.get("status") == "Delayed" for item in milestones)
+    week = current_week(project)
+    behind_plan = any(isinstance(item.get("week"), int) and item.get("week") < week and item.get("status") != "Completed" for item in milestones)
     if completed or (milestones and overall == 100):
         health = "Completed"
     elif delayed or serious_reported_risk:
         health = "At Risk"
-    elif reported_challenge or upcoming:
+    elif reported_challenge or upcoming or behind_plan:
         health = "Needs Attention"
     else:
         health = "On Track"

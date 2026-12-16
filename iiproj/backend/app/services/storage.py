@@ -1,18 +1,18 @@
 import os
 import time
 from pathlib import Path
+from urllib.request import urlopen
 from flask import current_app
 
-ALLOWED_EXTENSIONS = {"pdf", "doc", "docx", "txt", "md", "png", "jpg", "jpeg"}
 MAX_FILE_BYTES = 10 * 1024 * 1024
 
 
 def store_content(filename, content, content_type="application/octet-stream"):
     if len(content) > MAX_FILE_BYTES:
         raise ValueError("Files must be 10 MB or smaller.")
-    extension = Path(filename).suffix.lower().lstrip(".")
-    if extension not in ALLOWED_EXTENSIONS:
-        raise ValueError("This file type is not supported.")
+    if not isinstance(filename, str) or not Path(filename).name.strip() or filename in {".", ".."}:
+        raise ValueError("Choose a file with a valid name.")
+    extension = Path(filename).suffix.lower().lstrip(".")[:16]
     if all(current_app.config.get(key) for key in ("CLOUDINARY_CLOUD_NAME", "CLOUDINARY_API_KEY", "CLOUDINARY_API_SECRET")):
         import cloudinary
         import cloudinary.uploader
@@ -34,6 +34,24 @@ def signed_download(record):
         extension = Path(record.get("filename", "file")).suffix.lstrip(".") or None
         return cloudinary.utils.private_download_url(record["publicId"], extension, expires_at=int(time.time()) + 3600, attachment=True)
     return None
+
+
+def read_stored_content(record):
+    """Read a project-owned upload for bounded AI analysis."""
+    if record.get("storageProvider") == "local":
+        root = Path(current_app.config["LOCAL_UPLOAD_DIR"]).resolve()
+        path = Path(record.get("storagePath", "")).resolve()
+        if root not in path.parents or not path.is_file():
+            raise FileNotFoundError("Stored project file could not be read.")
+        content = path.read_bytes()
+    elif record.get("storageProvider") == "cloudinary":
+        with urlopen(signed_download(record), timeout=15) as response:
+            content = response.read(MAX_FILE_BYTES + 1)
+    else:
+        raise FileNotFoundError("Stored project file could not be read.")
+    if len(content) > MAX_FILE_BYTES:
+        raise ValueError("Project file is larger than the AI analysis limit.")
+    return content
 
 
 def delete_stored_file(record):

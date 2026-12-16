@@ -4,6 +4,7 @@ from ..middleware.auth import require_auth
 from ..services.store import now, project_for_user, serialize
 from ..services.health import refresh_project_health
 from ..utils.validation import json_body
+from .tracking import overview_for
 
 bp = Blueprint("progress", __name__)
 STATUSES = {"Not Started", "In Progress", "Completed", "Delayed"}
@@ -34,6 +35,13 @@ def update_milestone(project_id, milestone_id):
     if "dueDate" in data and (not isinstance(data["dueDate"], str) or len(data["dueDate"]) > 40):
         return jsonify({"error": "Due date must be a date string."}), 400
     changes = {k: data[k] for k in ("description", "completedTasks", "challenges", "dueDate") if k in data}
+    current = snap.to_dict()
+    all_tasks = current.get("tasks") if isinstance(current.get("tasks"), list) else []
+    if "completedTasks" in data and all_tasks:
+        done = {task.strip().casefold() for task in data["completedTasks"] if isinstance(task, str)}
+        progress = round(100 * sum(1 for task in all_tasks if isinstance(task, str) and task.strip().casefold() in done) / len(all_tasks))
+        changes["progress"] = progress
+        changes["status"] = "Completed" if progress == 100 else "In Progress" if progress else "Not Started"
     if "status" in data:
         if data["status"] not in STATUSES:
             return jsonify({"error": "Invalid milestone status."}), 400
@@ -53,7 +61,9 @@ def update_milestone(project_id, milestone_id):
     changes["updatedAt"] = now()
     ref.update(changes)
     health = refresh_project_health(project_id) or {"overallProgress": 0, "health": "On Track"}
-    return jsonify({"milestone": {**snap.to_dict(), **changes, "id": milestone_id}, "overallProgress": health["overallProgress"], "health": health["health"]})
+    overview = overview_for(project_id)
+    roadmap_row = next((item for item in overview["milestones"] if item.get("id") == milestone_id), None)
+    return jsonify({"milestone": {**snap.to_dict(), **changes, "id": milestone_id}, "row": roadmap_row, "overallProgress": health["overallProgress"], "health": health["health"], "planAdjustment": {"recommended": overview["adjustmentRecommended"], "reasons": [signal["message"] for signal in overview["signals"]]}})
 
 
 @bp.post("/projects/<project_id>/progress")
