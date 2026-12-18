@@ -63,7 +63,7 @@ def _load(project_id, check_in_id):
 
 def _view(record, include_messages=True):
     """What the API returns. Transcripts are private to the student, so history never includes them."""
-    keys = ("id", "projectId", "week", "status", "coverage", "collected", "studentTurns", "summary",
+    keys = ("id", "projectId", "week", "status", "coverage", "activeTopic", "collected", "studentTurns", "summary",
             "needsPlanReview", "progressUpdateId", "appliedSuggestions", "createdAt", "completedAt")
     view = {key: record.get(key) for key in keys}
     view["maxStudentTurns"] = rules.MAX_STUDENT_TURNS
@@ -154,7 +154,7 @@ def start(project_id):
         "projectId": project_id, "ownerId": g.user["uid"], "week": week, "status": "active",
         "messages": [{"role": "assistant", "content": reply, "suggestedReplies": suggested, "createdAt": now().isoformat()}],
         "collected": _empty_collected(), "coverage": {topic: False for topic in rules.TOPICS},
-        "studentTurns": 0, "createdAt": now(),
+        "activeTopic": "progress", "studentTurns": 0, "createdAt": now(),
     })
     return jsonify({"checkIn": _view(serialize(ref.get()))}), 201
 
@@ -172,7 +172,28 @@ def send_message(project_id, check_in_id):
     turns = record.get("studentTurns", 0)
     if turns >= rules.MAX_STUDENT_TURNS:
         raise ApiError("This check-in has reached its message limit. Please finish it to save your update.", 409)
-    text = required_text(json_body(["message"]), "message", MAX_MESSAGE_LEN)
+    body = json_body(["message"])
+    text = required_text(body, "message", MAX_MESSAGE_LEN)
+    coverage_so_far = record.get("coverage", {})
+    requested_topic = body.get("topic")
+    if requested_topic is not None and requested_topic not in rules.TOPICS:
+        raise ApiError("Choose a valid check-in topic.", 400)
+    first_uncovered = next((item for item in rules.TOPICS if not coverage_so_far.get(item)), "progress")
+    topic = requested_topic or record.get("activeTopic") or first_uncovered
+    if coverage_so_far.get(topic):
+        topic = first_uncovered
+
+    # A bare "yes" does not tell us what task, blocker, time estimate, or next step to record.
+    # Respond deterministically so the model cannot echo the same open question indefinitely.
+    if rules.is_affirmative_only(text):
+        stamp = now().isoformat()
+        followup = rules.affirmation_followup(topic)
+        messages = record.get("messages", []) + [
+            {"role": "user", "content": text, "createdAt": stamp},
+            {"role": "assistant", "content": followup, "suggestedReplies": [], "createdAt": stamp},
+        ]
+        ref.update({"messages": messages, "activeTopic": topic, "studentTurns": turns + 1})
+        return jsonify({"checkIn": _view(serialize(ref.get()))})
 
     milestones = _milestones(project_id)
     history = [{"role": m["role"], "content": m["content"]} for m in record.get("messages", [])]
@@ -181,7 +202,7 @@ def send_message(project_id, check_in_id):
         "milestones": rules.milestone_context(milestones),
         "behindScheduleMilestones": rules.behind_milestones(milestones, record["week"]),
         "previousCheckIns": rules.previous_context([r for r in _records(project_id) if r.get("ownerId") == g.user["uid"]]),
-        "coverageSoFar": record.get("coverage", {}), "collectedSoFar": record.get("collected", {}),
+        "coverageSoFar": coverage_so_far, "collectedSoFar": record.get("collected", {}), "focusTopic": topic,
         "conversation": (history + [{"role": "user", "content": text}])[-CONTEXT_MESSAGES:],
     }
     try:
@@ -195,12 +216,13 @@ def send_message(project_id, check_in_id):
 
     # Nothing is saved until the model's turn has been validated, so a failed turn can simply be retried.
     collected, coverage = rules.merge_collected(record.get("collected", {}), record.get("coverage", {}), turn["extracted"], turn["coverage"])
+    next_topic = topic if not coverage.get(topic) else next((item for item in rules.TOPICS if not coverage.get(item)), topic)
     stamp = now().isoformat()
     messages = record.get("messages", []) + [
         {"role": "user", "content": text, "createdAt": stamp},
         {"role": "assistant", "content": turn["reply"], "suggestedReplies": turn["suggestedReplies"], "createdAt": stamp},
     ]
-    ref.update({"messages": messages, "collected": collected, "coverage": coverage, "studentTurns": turns + 1})
+    ref.update({"messages": messages, "collected": collected, "coverage": coverage, "activeTopic": next_topic, "studentTurns": turns + 1})
     return jsonify({"checkIn": _view(serialize(ref.get()))})
 
 

@@ -100,7 +100,7 @@ export default function CheckIn() {
     setFailed(null)
     setChatError('')
     await run('send', async () => {
-      const r = await api(`/projects/${id}/checkins/${checkIn.id}/messages`, json('POST', { message }))
+      const r = await api(`/projects/${id}/checkins/${checkIn.id}/messages`, json('POST', { message, topic: checkIn.activeTopic }))
       setCheckIn(r.checkIn)
     }, (e) => {
       setChatError(e.message)
@@ -194,6 +194,7 @@ export default function CheckIn() {
         <Conversation
           checkIn={checkIn} project={project} input={input} setInput={setInput}
           pending={pending} failed={failed} chatError={chatError} busy={busy}
+          onSelectTopic={(topic) => setCheckIn((current) => ({ ...current, activeTopic: topic }))}
           onSend={send} onRetry={() => send(failed)} onDismissError={() => { setChatError(''); setFailed(null) }}
           onFinish={askFinish} onDiscard={askDiscard}
         />
@@ -341,7 +342,7 @@ function Confidence({ value }) {
 
 /* ------------------------------------------------------------------ live conversation */
 
-function Conversation({ checkIn, project, input, setInput, pending, failed, chatError, busy, onSend, onRetry, onDismissError, onFinish, onDiscard }) {
+function Conversation({ checkIn, project, input, setInput, pending, failed, chatError, busy, onSend, onRetry, onDismissError, onFinish, onDiscard, onSelectTopic }) {
   const stream = useRef(null)
   const box = useRef(null)
   const coverage = checkIn.coverage || {}
@@ -349,7 +350,7 @@ function Conversation({ checkIn, project, input, setInput, pending, failed, chat
   const limitHit = checkIn.studentTurns >= checkIn.maxStudentTurns
   const replying = busy === 'send'
   const locked = !!busy
-  const current = TOPICS.find((t) => !coverage[t.key])
+  const current = TOPICS.find((t) => t.key === checkIn.activeTopic && !coverage[t.key]) || TOPICS.find((t) => !coverage[t.key])
 
   // Keep the newest message in view (scroll only the chat box, not the whole page).
   useLayoutEffect(() => {
@@ -386,9 +387,9 @@ function Conversation({ checkIn, project, input, setInput, pending, failed, chat
           {TOPICS.map(({ key, label, Icon }) => {
             const state = coverage[key] ? 'done' : current?.key === key ? 'now' : ''
             return (
-              <span key={key} className={`ci-topic ${state}`}>
+              <button key={key} type="button" className={`ci-topic ${state}`} disabled={locked || coverage[key]} onClick={() => onSelectTopic(key)} aria-current={current?.key === key ? 'step' : undefined} title={coverage[key] ? 'This topic is already covered' : `Talk about ${label.toLowerCase()} now`}>
                 <span className="ci-topic-icon">{coverage[key] ? <Check size={12} /> : <Icon size={12} />}</span>{label}
-              </span>
+              </button>
             )
           })}
           <span className="ci-topic-progress"><i style={{ width: `${(covered / TOPICS.length) * 100}%` }} /></span>
@@ -454,8 +455,10 @@ function Conversation({ checkIn, project, input, setInput, pending, failed, chat
           <ul className="ci-checklist">
             {TOPICS.map(({ key, label, hint, Icon }) => (
               <li key={key} className={coverage[key] ? 'done' : current?.key === key ? 'now' : ''}>
-                <span className="ci-check-icon">{coverage[key] ? <Check size={13} /> : <Icon size={13} />}</span>
-                <span><b>{label}</b><small>{coverage[key] ? 'Covered' : current?.key === key ? 'Talking about this now' : hint}</small></span>
+                <button type="button" onClick={() => onSelectTopic(key)} disabled={locked || coverage[key]} aria-current={current?.key === key ? 'step' : undefined} title={coverage[key] ? 'This topic is already covered' : `Select ${label.toLowerCase()}`}>
+                  <span className="ci-check-icon">{coverage[key] ? <Check size={13} /> : <Icon size={13} />}</span>
+                  <span><b>{label}</b><small>{coverage[key] ? 'Covered' : current?.key === key ? 'Talking about this now' : hint}</small></span>
+                </button>
               </li>
             ))}
           </ul>

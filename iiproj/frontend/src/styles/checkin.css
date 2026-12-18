@@ -296,3 +296,4 @@
   .ci-result-hero{padding:18px}
   .ci-checklist{grid-template-columns:1fr}
 }
+.ci-topic-bar .ci-topic{border:0;font-family:inherit;cursor:pointer}.ci-topic-bar .ci-topic:disabled{cursor:default;opacity:1}.ci-checklist li>button{display:flex;align-items:center;gap:11px;width:100%;padding:8px;border:0;border-radius:10px;background:transparent;text-align:left;font:inherit;cursor:pointer}.ci-checklist li>button:disabled{cursor:default}.ci-checklist li>button:not(:disabled):hover{background:#f4f6fb}.ci-checklist li>button>span:last-child{display:flex;flex-direction:column;gap:2px}
