@@ -14,7 +14,9 @@ def project_for_user(project_id: str, user: dict[str, Any], write: bool = False)
     if not snap.exists:
         raise ApiError("Project not found.", 404)
     project = snap.to_dict()
-    if user["role"] != "admin" and project.get("ownerId") != user["uid"]:
+    is_owner = project.get("ownerId") == user["uid"]
+    is_member = user.get("role") == "student" and user["uid"] in project.get("memberIds", [])
+    if user["role"] != "admin" and not is_owner and not is_member:
         assignment = db.collection("facultyAssignments").where("projectId", "==", project_id).where("facultyId", "==", user["uid"]).limit(1).stream()
         if write or user["role"] != "faculty" or not list(assignment):
             raise ApiError("You do not have access to this project.", 403)

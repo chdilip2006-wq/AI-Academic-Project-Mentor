@@ -44,6 +44,7 @@ def initialize_mongodb(config):
         "blueprintHistory": [("projectId", 1)], "mentorSessions": [("projectId", 1), ("ownerId", 1)],
         "facultyAccessRequests": [("userId", 1), ("status", 1)],
         "weeklyCheckIns": [("projectId", 1), ("ownerId", 1), ("status", 1)],
+        "messageConversations": [("participantIds", 1), ("updatedAt", -1)], "messages": [("conversationId", 1), ("createdAt", 1)],
     }.items():
         for field in fields:
             _database[collection].create_index([field])
