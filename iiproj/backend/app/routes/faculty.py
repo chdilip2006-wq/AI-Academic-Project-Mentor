@@ -21,8 +21,15 @@ def dashboard():
         if not doc.exists:
             continue
         project = serialize(doc)
-        user_doc = db.collection("users").document(project.get("ownerId", "")).get()
-        project["student"] = user_doc.to_dict() if user_doc.exists else {"name": "Student"}
+        member_ids = list(dict.fromkeys([project.get("ownerId"), *project.get("memberIds", [])]))
+        students = []
+        for uid in filter(None, member_ids):
+            user_doc = db.collection("users").document(uid).get()
+            if user_doc.exists:
+                user = user_doc.to_dict() or {}
+                students.append({"uid": uid, "name": user.get("name", "Student"), "email": user.get("email", ""), "isOwner": uid == project.get("ownerId")})
+        project["students"] = students
+        project["student"] = students[0] if students else {"name": "Student"}
         rows.append(project)
     delayed = []
     for project in rows:
@@ -32,7 +39,7 @@ def dashboard():
     at_risk = [p for p in rows if p.get("health") == "At Risk" or p.get("planningStatus") == "failed"]
     in_progress = [p for p in rows if p.get("status", "").lower() in ("planned", "in progress")]
     completed = [p for p in rows if p.get("status", "").lower() == "completed"]
-    return jsonify({"summary": {"assignedProjects": len(rows), "assignedStudents": len({p.get("ownerId") for p in rows if p.get("ownerId")}), "inProgress": len(in_progress), "completed": len(completed), "delayed": len(delayed), "atRisk": len(at_risk)}, "projects": rows})
+    return jsonify({"summary": {"assignedProjects": len(rows), "assignedStudents": len({student["uid"] for p in rows for student in p.get("students", [])}), "inProgress": len(in_progress), "completed": len(completed), "delayed": len(delayed), "atRisk": len(at_risk)}, "projects": rows})
 
 
 @bp.get("/faculty/projects/<project_id>")
@@ -40,6 +47,13 @@ def dashboard():
 def faculty_project(project_id):
     _, project = project_for_user(project_id, g.user)
     project["id"] = project_id
+    member_ids = list(dict.fromkeys([project.get("ownerId"), *project.get("memberIds", [])]))
+    project["students"] = []
+    for uid in filter(None, member_ids):
+        user_doc = db.collection("users").document(uid).get()
+        if user_doc.exists:
+            student = user_doc.to_dict() or {}
+            project["students"].append({"uid": uid, "name": student.get("name", "Student"), "email": student.get("email", ""), "isOwner": uid == project.get("ownerId")})
     milestones = [serialize(d) for d in db.collection("milestones").where("projectId", "==", project_id).stream()]
     progress = [serialize(d) for d in db.collection("progressUpdates").where("projectId", "==", project_id).stream()]
     summary = project.get("facultySummary") or "Generate an AI summary when you want a concise review of this project."

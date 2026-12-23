@@ -1,5 +1,5 @@
 import { Navigate, NavLink, Outlet, useLocation } from 'react-router-dom'
-import { BookOpen, Bot, ClipboardList, FileText, FolderKanban, LayoutDashboard, LogOut, Menu, UserRound, Users, X } from 'lucide-react'
+import { BookOpen, Bot, ClipboardList, FileText, FolderKanban, LayoutDashboard, LogOut, Menu, MessageCircle, UserRound, Users, X } from 'lucide-react'
 import { useAuth } from '../contexts/AuthContext'
 import { useEffect, useState } from 'react'
 import { api } from '../services/api'
@@ -23,11 +23,11 @@ export default function AppLayout() {
     return () => window.removeEventListener('skill-assessment-complete', assessmentCompleted)
   }, [])
   const links = user?.role === 'faculty'
-    ? [{ to: '/', label: 'Dashboard', icon: LayoutDashboard }, { to: '/faculty', label: 'Assigned projects', icon: Users }]
+    ? [{ to: '/', label: 'Dashboard', icon: LayoutDashboard }, { to: '/faculty', label: 'Assigned projects', icon: Users }, { to: '/messages', label: 'Messages', icon: MessageCircle }]
     : user?.role === 'admin'
-      ? [{ to: '/', label: 'Dashboard', icon: LayoutDashboard }, { to: '/admin', label: 'User management', icon: Users }]
-      : [{ to: '/', label: 'Dashboard', icon: LayoutDashboard }, { to: '/profile', label: 'My profile', icon: UserRound }, { to: '/skill-assessment', label: 'Skill assessment', icon: ClipboardList }, { to: '/projects/new', label: 'New project idea', icon: BookOpen }]
-  const title = location.pathname.includes('/skill-assessment') ? 'Skill assessment' : location.pathname.includes('/mentor') ? 'AI Mentor' : location.pathname.includes('/documents') ? 'Documentation' : location.pathname.includes('/risks') ? 'Risk management' : location.pathname.includes('/projects/') ? 'Project workspace' : location.pathname === '/profile' ? 'My profile' : 'Workspace'
+      ? [{ to: '/', label: 'Dashboard', icon: LayoutDashboard }, { to: '/admin', label: 'User management', icon: Users }, { to: '/messages', label: 'Messages', icon: MessageCircle }]
+      : [{ to: '/', label: 'Dashboard', icon: LayoutDashboard }, { to: '/profile', label: 'My profile', icon: UserRound }, { to: '/skill-assessment', label: 'Skill assessment', icon: ClipboardList }, { to: '/projects/new', label: 'New project idea', icon: BookOpen }, { to: '/messages', label: 'Messages', icon: MessageCircle }]
+  const title = location.pathname === '/messages' ? 'Messages' : location.pathname.includes('/skill-assessment') ? 'Skill assessment' : location.pathname.includes('/mentor') ? 'AI Mentor' : location.pathname.includes('/documents') ? 'Documentation' : location.pathname.includes('/risks') ? 'Risk management' : location.pathname.includes('/projects/') ? 'Project workspace' : location.pathname === '/profile' ? 'My profile' : 'Workspace'
   if (user?.role === 'student' && profileCheck.loading) return <div className="screen-loading">Loading your profile…</div>
   if (user?.role === 'student' && profileCheck.error) return <div className="screen-loading"><div><p>Could not load your profile: {profileCheck.error}</p><button className="button button-primary" onClick={() => window.location.reload()}>Retry</button></div></div>
   if (user?.role === 'student' && !profileCheck.profile?.skillAssessment?.completedAt && location.pathname !== '/skill-assessment') return <Navigate to="/skill-assessment" replace />

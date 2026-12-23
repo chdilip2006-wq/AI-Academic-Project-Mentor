@@ -105,7 +105,9 @@ def assign_faculty():
     if existing:
         return jsonify({"message": "Faculty assignment already exists."}), 200
     ref = db.collection("facultyAssignments").document()
-    ref.set({"facultyId": str(data["facultyId"]), "studentId": project.to_dict().get("ownerId"), "projectId": str(data["projectId"]), "assignedBy": g.user["uid"], "createdAt": now()})
+    project_data = project.to_dict() or {}
+    student_ids = list(dict.fromkeys([project_data.get("ownerId"), *project_data.get("memberIds", [])]))
+    ref.set({"facultyId": str(data["facultyId"]), "studentId": project_data.get("ownerId"), "studentIds": student_ids, "projectId": str(data["projectId"]), "assignedBy": g.user["uid"], "createdAt": now()})
     return jsonify({"message": "Faculty assignment saved."}), 201
 
 
@@ -117,9 +119,14 @@ def list_assignments():
         assignment = serialize(doc)
         faculty = db.collection("users").document(assignment.get("facultyId", "")).get()
         project = db.collection("projects").document(assignment.get("projectId", "")).get()
-        student_id = assignment.get("studentId") or ((project.to_dict() or {}).get("ownerId") if project.exists else "")
-        student = db.collection("users").document(student_id or "").get()
-        rows.append({**assignment, "faculty": (faculty.to_dict() or {}).get("name", "Faculty") if faculty.exists else "Faculty", "student": (student.to_dict() or {}).get("name", "Student") if student.exists else "Student", "project": (project.to_dict() or {}).get("title", "Project") if project.exists else "Project"})
+        project_data = project.to_dict() or {} if project.exists else {}
+        student_ids = list(dict.fromkeys([project_data.get("ownerId"), *project_data.get("memberIds", assignment.get("studentIds", []))]))
+        students = []
+        for student_id in filter(None, student_ids):
+            student = db.collection("users").document(student_id).get()
+            if student.exists:
+                students.append((student.to_dict() or {}).get("name", "Student"))
+        rows.append({**assignment, "studentIds": student_ids, "faculty": (faculty.to_dict() or {}).get("name", "Faculty") if faculty.exists else "Faculty", "student": ", ".join(students) or "Student", "studentCount": len(students), "project": project_data.get("title", "Project")})
     return jsonify({"assignments": rows})
 
 
