@@ -1,10 +1,43 @@
 from flask import Blueprint, g, jsonify
+from hashlib import sha256
+import json
 from ..extensions import db
 from ..middleware.auth import require_auth
 from ..middleware.rate_limit import rate_limit
-from ..services.store import project_for_user, serialize
+from ..services.store import now, project_for_user, serialize
 
 bp = Blueprint("faculty", __name__)
+
+
+def _faculty_summary(project_id, project, milestones, progress, force=False):
+    from ..agents.groq import generate_json
+    risk_docs = [serialize(item) for item in db.collection("riskAssessments").where("projectId", "==", project_id).stream()]
+    project_context = {key: project.get(key) for key in ("title", "idea", "domain", "status", "planningStatus", "overallProgress", "health", "blueprint", "memberIds")}
+    input_data = {"project": project_context, "milestones": milestones, "progress": progress, "risks": risk_docs}
+    fingerprint = sha256(json.dumps(input_data, sort_keys=True, default=str, ensure_ascii=False).encode("utf-8")).hexdigest()
+    existing = project.get("facultySummary")
+    if existing and project.get("facultySummaryInputHash") == fingerprint and not force:
+        generated_at = project.get("facultySummaryGeneratedAt")
+        generated_at = generated_at.isoformat() if hasattr(generated_at, "isoformat") else generated_at
+        return {"summary": existing, "generatedAt": generated_at, "stale": False}
+    try:
+        result = generate_json(
+            "Write a concise, professional faculty mentor summary in 3-5 sentences. State current project health, verified progress, blockers and one useful next focus when the supplied data supports them. Use only supplied facts. Do not invent completed work, risks, blockers, dates, or results. Return JSON with key summary.",
+            input_data,
+            usage_context={"projectId": project_id, "ownerId": project.get("ownerId"), "agent": "faculty_summary"},
+        )
+        summary = result.get("summary") if isinstance(result, dict) else None
+        if not isinstance(summary, str) or not summary.strip():
+            raise ValueError("The faculty summary agent returned an empty summary.")
+        saved_at = now()
+        db.collection("projects").document(project_id).update({"facultySummary": summary.strip(), "facultySummaryGeneratedAt": saved_at, "facultySummaryInputHash": fingerprint})
+        return {"summary": summary.strip(), "generatedAt": saved_at, "stale": False}
+    except Exception as error:
+        from flask import current_app
+        current_app.logger.warning("Faculty summary refresh failed project_id=%s error_type=%s", project_id, type(error).__name__)
+        generated_at = project.get("facultySummaryGeneratedAt")
+        generated_at = generated_at.isoformat() if hasattr(generated_at, "isoformat") else generated_at
+        return {"summary": existing or "The project summary will appear when the AI service is available.", "generatedAt": generated_at, "stale": bool(existing)}
 
 
 @bp.get("/faculty/dashboard")
@@ -56,8 +89,8 @@ def faculty_project(project_id):
             project["students"].append({"uid": uid, "name": student.get("name", "Student"), "email": student.get("email", ""), "isOwner": uid == project.get("ownerId")})
     milestones = [serialize(d) for d in db.collection("milestones").where("projectId", "==", project_id).stream()]
     progress = [serialize(d) for d in db.collection("progressUpdates").where("projectId", "==", project_id).stream()]
-    summary = project.get("facultySummary") or "Generate an AI summary when you want a concise review of this project."
-    return jsonify({"project": project, "milestones": milestones, "progressUpdates": progress, "aiSummary": summary, "summaryGeneratedAt": project.get("facultySummaryGeneratedAt")})
+    summary = _faculty_summary(project_id, project, milestones, progress)
+    return jsonify({"project": project, "milestones": milestones, "progressUpdates": progress, "aiSummary": summary["summary"], "summaryGeneratedAt": summary["generatedAt"], "summaryStale": summary["stale"]})
 
 
 @bp.post("/faculty/projects/<project_id>/summary")
@@ -67,15 +100,8 @@ def generate_faculty_summary(project_id):
     _, project = project_for_user(project_id, g.user)
     milestones = [serialize(item) for item in db.collection("milestones").where("projectId", "==", project_id).stream()]
     progress = [serialize(item) for item in db.collection("progressUpdates").where("projectId", "==", project_id).stream()]
-    from ..agents.groq import generate_json
-    try:
-        result = generate_json("Summarize the student's project, progress, project health, and faculty attention points in 3-5 sentences. Use only supplied facts. Include existing risks where relevant; never invent completed work or results. Return JSON with key summary.", {"project": project, "milestones": milestones, "progress": progress, "risks": (project.get("blueprint") or {}).get("risks", {})}, usage_context={"projectId": project_id, "ownerId": project.get("ownerId"), "agent": "faculty_summary"})
-    except Exception as error:
-        message = str(error) if "Groq" in str(error) else "The faculty summary service is temporarily unavailable."
-        return jsonify({"error": message}), 503
-    if not isinstance(result, dict) or not isinstance(result.get("summary"), str):
-        return jsonify({"error": "The faculty summary agent returned an invalid response. Please retry."}), 502
-    from ..services.store import now
-    saved_at = now()
-    db.collection("projects").document(project_id).update({"facultySummary": result["summary"], "facultySummaryGeneratedAt": saved_at})
-    return jsonify({"aiSummary": result["summary"], "summaryGeneratedAt": saved_at.isoformat()})
+    summary = _faculty_summary(project_id, project, milestones, progress, force=True)
+    if summary["stale"] or summary["summary"].startswith("The project summary will appear"):
+        return jsonify({"error": "The faculty summary service is temporarily unavailable."}), 503
+    generated_at = summary["generatedAt"]
+    return jsonify({"aiSummary": summary["summary"], "summaryGeneratedAt": generated_at.isoformat() if hasattr(generated_at, "isoformat") else generated_at})
