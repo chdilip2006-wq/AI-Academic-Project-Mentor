@@ -10,6 +10,7 @@ A React and Flask workspace for academic project planning, mentoring, milestones
 - Authentication: bcrypt password hashes and signed, one-hour JWT bearer tokens
 - File storage: Cloudinary when configured; local `backend/local_uploads` storage for development
 - AI: Groq-backed five-agent planning pipeline (Feasibility, Scope, Technology, Milestones, and Risk), plus conversational mentor
+- Voice AI: Deepgram speech-to-text and text-to-speech, with Groq retained as the mentor answer model
 - Deployment: Vercel frontend and Render backend
 
 The browser keeps the access token in `sessionStorage` for the current tab session. The API loads the user and role from MongoDB on each protected request. Public registration creates a student account only after required academic details and at least one named skill with a self-reported proficiency level are supplied. After account creation, students complete a short multiple-choice skills assessment; its domain-level signals help tailor feasibility and technology recommendations and can be retaken from the workspace. Programming languages, prior experience, and GitHub are optional. New users can request faculty access; an administrator must approve the pending request before the account receives faculty permissions. Bootstrap the first admin once through the trusted-shell `backend/create_admin.py` utility. Existing admins can grant additional admin access to another account from role management; self-role changes are blocked.
@@ -33,7 +34,7 @@ frontend/
 
 - [High-level architecture](HIGH_LEVEL_ARCHITECTURE.md) and [low-level architecture](LOW_LEVEL_ARCHITECTURE.md)
 - [Database schema](DATABASE_SCHEMA.md), [API reference](API_REFERENCE.md), and [AI workflow](AI_WORKFLOW.md)
-- [Project health rules](PROJECT_HEALTH.md), [testing guide](TESTING.md), and [end-to-end demo](DEMO_GUIDE.md)
+- [Project report](PROJECT_REPORT.md), [project health rules](PROJECT_HEALTH.md), [testing guide](TESTING.md), and [demo guide](DEMO_GUIDE.md)
 
 ## MongoDB Atlas and backend configuration
 
@@ -65,9 +66,13 @@ Set `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, and `CLOUDINARY_API_SECRET` o
 
 Set `GROQ_API_KEY` and `GROQ_MODEL` in `backend/.env` for the conversational mentor and other AI features. Blueprint agents can each override those values with `AGENT_<NAME>_API_KEY` and `AGENT_<NAME>_MODEL` (`FEASIBILITY`, `SCOPE`, `TECHNOLOGY`, `MILESTONES`, `RISKS`). Each also has independent `MAX_OUTPUT_TOKENS`, `TIMEOUT_MS`, and optional input/output cost-per-million settings. Defaults use Groq GPT-OSS models; choose models enabled for your GroqCloud account. Leave cost rates unset unless you have verified the applicable price, so the dashboard does not present an invented cost.
 
+Set `DEEPGRAM_API_KEY` in `backend/.env` for AI mentor voice. The default STT model is `nova-3`; the default TTS voice is `aura-2-thalia-en`. Browser audio is sent to authenticated Flask endpoints; the key is never sent to the frontend. Without the key, typed mentor chat continues to work, but voice requests return a configuration error.
+
 All agent keys fall back to `GROQ_API_KEY`. Configure `AI_MAX_AGENT_REQUESTS_PER_PROJECT` and `AI_MAX_TOKENS_PER_PROJECT` to cap tracked AI usage per project. The per-project usage panel combines blueprint agents with project-scoped mentor chats, risk reviews, plan adjustments, document generation, and faculty summaries, showing input/output/total tokens by feature. Provider token data is recorded as calls occur; older non-blueprint calls made before this tracking was added cannot be reconstructed. Cost is shown only when estimates cover the recorded token usage. `AI_MOCK_MODE=true` returns deterministic fixture outputs without making provider requests; it does not consume provider tokens.
 
 The project mentor accepts project uploads and can reuse saved files in a chat. It extracts text from common formats (PDF, DOCX, PPTX, XLSX, text, and source files), analyzes common raster images with the configured `GROQ_VISION_MODEL`, and reads up to two public HTTP(S) pages pasted into a message. The default vision model is `qwen/qwen3.8-27b`; choose a vision-capable model enabled for your GroqCloud account if needed. Uploads up to 10 MB are stored, but unsupported binary formats remain attachments without readable AI context. Mentor messages can include up to five files and three images. Uploaded content and linked pages are treated as untrusted reference material.
+
+Projects store an owner/team lead and multiple student member IDs. Administrators assign faculty to projects, giving the assignee read access to the whole roster and its project progress. The faculty project summary is regenerated when relevant project data changes and cached while the source data remains unchanged. The Messages screen derives contacts from these project relationships and role hierarchy.
 
 The planner stores each validated agent result immediately. If an agent fails, completed upstream outputs remain available and the project offers a resume action which retries from the failed agent through its downstream dependents. Repeated calls are guarded with per-project run locks, and planner/API retries are disabled by default. Tests always use isolated MongoDB fixtures and mocked AI; they never make Groq calls.
 

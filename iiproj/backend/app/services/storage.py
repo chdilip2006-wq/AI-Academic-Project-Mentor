@@ -5,6 +5,7 @@ from urllib.request import urlopen
 from flask import current_app
 
 MAX_FILE_BYTES = 10 * 1024 * 1024
+BLOCKED_UPLOAD_EXTENSIONS = {".bat", ".cmd", ".com", ".dll", ".exe", ".msi", ".ps1", ".scr", ".sh"}
 
 
 def store_content(filename, content, content_type="application/octet-stream"):
@@ -12,6 +13,8 @@ def store_content(filename, content, content_type="application/octet-stream"):
         raise ValueError("Files must be 10 MB or smaller.")
     if not isinstance(filename, str) or not Path(filename).name.strip() or filename in {".", ".."}:
         raise ValueError("Choose a file with a valid name.")
+    if Path(filename).suffix.lower() in BLOCKED_UPLOAD_EXTENSIONS:
+        raise ValueError("Executable and script files cannot be uploaded to a project.")
     extension = Path(filename).suffix.lower().lstrip(".")[:16]
     if all(current_app.config.get(key) for key in ("CLOUDINARY_CLOUD_NAME", "CLOUDINARY_API_KEY", "CLOUDINARY_API_SECRET")):
         import cloudinary
