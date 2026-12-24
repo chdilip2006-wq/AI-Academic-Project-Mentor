@@ -64,10 +64,14 @@ function MentorPage() {
   const [uploadingFiles, setUploadingFiles] = useState(false)
   const fileInputRef = useRef(null)
   const end = useRef(null)
-  const recognitionRef = useRef(null)
+  const recorderRef = useRef(null)
+  const audioStreamRef = useRef(null)
+  const audioContextRef = useRef(null)
+  const audioFrameRef = useRef(null)
+  const audioPlaybackRef = useRef(null)
+  const recordingStartedAtRef = useRef(0)
   const voiceModeRef = useRef(false)
   const busyRef = useRef(false)
-  const finalTranscriptRef = useRef('')
   const sendMessageRef = useRef(null)
   const sessionProjectRef = useRef('')
   const currentSessionRef = useRef('')
@@ -112,58 +116,99 @@ function MentorPage() {
   useEffect(() => { end.current?.scrollIntoView({ behavior: 'smooth' }) }, [messages, busy])
 
   useEffect(() => {
-    const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition
-    if (!Recognition) return undefined
-    setVoiceSupported(true)
-    const recognition = new Recognition()
-    recognition.lang = navigator.language || 'en-US'
-    recognition.continuous = false
-    recognition.interimResults = true
-    recognitionRef.current = recognition
-    recognition.onresult = event => {
-      let finalText = ''
-      let interimText = ''
-      for (let i = event.resultIndex; i < event.results.length; i += 1) {
-        const text = event.results[i][0]?.transcript || ''
-        if (event.results[i].isFinal) finalText += text
-        else interimText += text
-      }
-      if (finalText) finalTranscriptRef.current = `${finalTranscriptRef.current} ${finalText}`.trim()
-      setInput(`${finalTranscriptRef.current} ${interimText}`.trim())
-    }
-    recognition.onerror = event => {
-      if (event.error !== 'aborted' && event.error !== 'no-speech') setError(`Voice input failed: ${event.error}. You can still type your message.`)
-    }
-    recognition.onend = () => {
-      setListening(false)
-      const transcript = finalTranscriptRef.current.trim()
-      finalTranscriptRef.current = ''
-      if (transcript && voiceModeRef.current) sendMessageRef.current?.(transcript, true)
-      else if (voiceModeRef.current && !busyRef.current && !window.speechSynthesis?.speaking) window.setTimeout(startListening, 250)
-    }
+    setVoiceSupported(!!(navigator.mediaDevices?.getUserMedia && window.MediaRecorder && (window.AudioContext || window.webkitAudioContext)))
     return () => {
       voiceModeRef.current = false
-      recognition.onresult = null
-      recognition.onend = null
-      try { recognition.stop() } catch { /* Recognition may already be inactive during route cleanup. */ }
-      recognitionRef.current = null
-      window.speechSynthesis?.cancel()
+      if (audioFrameRef.current) cancelAnimationFrame(audioFrameRef.current)
+      if (recorderRef.current?.state !== 'inactive') recorderRef.current?.stop()
+      audioStreamRef.current?.getTracks().forEach(track => track.stop())
+      audioContextRef.current?.close().catch(() => {})
+      if (audioPlaybackRef.current) { audioPlaybackRef.current.pause(); URL.revokeObjectURL(audioPlaybackRef.current.src) }
     }
   }, [])
 
-  function startListening() {
-    const recognition = recognitionRef.current
-    if (!recognition || !voiceModeRef.current || busyRef.current || window.speechSynthesis?.speaking) return
-    try { finalTranscriptRef.current = ''; recognition.start(); setListening(true); setError('') }
-    catch { /* The recognition session may already be starting. */ }
+  function stopRecording() {
+    if (audioFrameRef.current) cancelAnimationFrame(audioFrameRef.current)
+    audioFrameRef.current = null
+    const recorder = recorderRef.current
+    if (recorder && recorder.state !== 'inactive') recorder.stop()
+  }
+
+  async function startListening() {
+    if (!voiceModeRef.current || busyRef.current || recorderRef.current?.state === 'recording') return
+    try {
+      setError('')
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      if (!voiceModeRef.current) { stream.getTracks().forEach(track => track.stop()); return }
+      audioStreamRef.current = stream
+      const mimeType = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'].find(type => window.MediaRecorder.isTypeSupported(type))
+      const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined)
+      recorderRef.current = recorder
+      const chunks = []
+      recorder.ondataavailable = event => { if (event.data?.size) chunks.push(event.data) }
+      recorder.onstop = async () => {
+        setListening(false)
+        stream.getTracks().forEach(track => track.stop())
+        audioStreamRef.current = null
+        audioContextRef.current?.close().catch(() => {})
+        audioContextRef.current = null
+        recorderRef.current = null
+        if (!voiceModeRef.current || !chunks.length) return
+        try {
+          const audio = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' })
+          const form = new FormData()
+          form.append('audio', audio, `mentor-recording.${audio.type.includes('mp4') ? 'mp4' : 'webm'}`)
+          const result = await api(`/projects/${id}/voice/transcribe`, { method: 'POST', body: form })
+          const transcript = (result.transcript || '').trim()
+          if (transcript && voiceModeRef.current) {
+            setInput(transcript)
+            sendMessageRef.current?.(transcript, true)
+          } else if (voiceModeRef.current) {
+            setError('I didn’t catch that. Please try speaking again.')
+            window.setTimeout(startListening, 350)
+          }
+        } catch (e) {
+          if (voiceModeRef.current) { setError(e.message); window.setTimeout(startListening, 700) }
+        }
+      }
+      recorder.start(250)
+      recordingStartedAtRef.current = Date.now()
+      setListening(true)
+      const AudioContextClass = window.AudioContext || window.webkitAudioContext
+      const context = new AudioContextClass()
+      audioContextRef.current = context
+      const analyser = context.createAnalyser()
+      analyser.fftSize = 512
+      context.createMediaStreamSource(stream).connect(analyser)
+      const samples = new Uint8Array(analyser.fftSize)
+      let speechStartedAt = 0
+      let lastSoundAt = 0
+      const detectPause = () => {
+        if (recorderRef.current !== recorder || recorder.state !== 'recording') return
+        analyser.getByteTimeDomainData(samples)
+        let energy = 0
+        for (const sample of samples) { const value = (sample - 128) / 128; energy += value * value }
+        const isSound = Math.sqrt(energy / samples.length) > 0.018
+        if (isSound) { if (!speechStartedAt) speechStartedAt = Date.now(); lastSoundAt = Date.now() }
+        const now = Date.now()
+        if ((speechStartedAt && now - lastSoundAt > 1100 && now - speechStartedAt > 500) || now - recordingStartedAtRef.current > 25000) {
+          stopRecording()
+          return
+        }
+        audioFrameRef.current = requestAnimationFrame(detectPause)
+      }
+      audioFrameRef.current = requestAnimationFrame(detectPause)
+    } catch (e) {
+      setListening(false)
+      setError(e.name === 'NotAllowedError' ? 'Allow microphone access to use voice input. You can still type your message.' : 'Could not start microphone recording. You can still type your message.')
+    }
   }
 
   function toggleVoice() {
     if (voiceModeRef.current && speaking) {
-      window.speechSynthesis?.cancel()
+      if (audioPlaybackRef.current) { audioPlaybackRef.current.pause(); URL.revokeObjectURL(audioPlaybackRef.current.src); audioPlaybackRef.current = null }
       setSpeaking(false)
       setListening(false)
-      finalTranscriptRef.current = ''
       setError('')
       window.setTimeout(startListening, 100)
       return
@@ -174,27 +219,23 @@ function MentorPage() {
     setError('')
     if (next) startListening()
     else {
-      recognitionRef.current?.stop()
-      window.speechSynthesis?.cancel()
+      stopRecording()
+      if (audioPlaybackRef.current) { audioPlaybackRef.current.pause(); URL.revokeObjectURL(audioPlaybackRef.current.src); audioPlaybackRef.current = null }
       setListening(false); setSpeaking(false)
     }
   }
 
   function speakMentorReply(text) {
-    if (!text || !window.speechSynthesis || typeof window.SpeechSynthesisUtterance !== 'function') return false
-    window.speechSynthesis.cancel()
-    const utterance = new window.SpeechSynthesisUtterance(text)
-    utterance.lang = navigator.language || 'en-US'
-    utterance.onstart = () => setSpeaking(true)
-    utterance.onend = () => {
-      setSpeaking(false)
-      if (voiceModeRef.current) window.setTimeout(startListening, 250)
-    }
-    utterance.onerror = () => {
-      setSpeaking(false)
-      if (voiceModeRef.current) window.setTimeout(startListening, 250)
-    }
-    window.speechSynthesis.speak(utterance)
+    if (!text) return false
+    setSpeaking(true)
+    api(`/projects/${id}/voice/speak`, { ...json('POST', { text }), responseType: 'blob' }).then(blob => {
+      if (!voiceModeRef.current) { setSpeaking(false); return }
+      const audio = new Audio(URL.createObjectURL(blob))
+      audioPlaybackRef.current = audio
+      audio.onended = () => { URL.revokeObjectURL(audio.src); audioPlaybackRef.current = null; setSpeaking(false); if (voiceModeRef.current) window.setTimeout(startListening, 250) }
+      audio.onerror = () => { URL.revokeObjectURL(audio.src); audioPlaybackRef.current = null; setSpeaking(false); if (voiceModeRef.current) { setError('Could not play the mentor’s voice reply.'); window.setTimeout(startListening, 600) } }
+      return audio.play()
+    }).catch(e => { setSpeaking(false); if (voiceModeRef.current) { setError(e.message); window.setTimeout(startListening, 700) } })
     return true
   }
 
@@ -316,8 +357,8 @@ function MentorPage() {
         {busy && <div className="typing"><span/><span/><span/> Thinking about your project…</div>}<div ref={end}/>
       </div>
       {error && <div className="alert alert-error chat-error">{error}</div>}{notice && <div className="alert alert-success chat-error">{notice}</div>}
-      {voiceMode && <div className="mentor-voice-status" role="status">{listening ? 'Listening… speak your question.' : speaking ? 'Speaking the reply… tap the microphone to stop and ask something.' : busy ? 'Preparing your reply…' : 'Voice chat is on. You can speak when the microphone is ready.'} Your spoken messages and mentor replies also appear in this chat.</div>}
-      <form className="chat-composer" onSubmit={send}><div className="mentor-attachment-row">{attachedFiles.map(file => <span className="mentor-attachment-chip" key={file.id}><FileText size={12}/>{file.filename}<button type="button" aria-label={`Remove ${file.filename}`} onClick={() => setAttachedFiles(items => items.filter(item => item.id !== file.id))}><X size={12}/></button></span>)}{projectFiles.some(file => !attachedFiles.some(item => item.id === file.id)) && <select className="mentor-file-select" value="" disabled={attachedFiles.length >= 5} onChange={event => { const file = projectFiles.find(item => item.id === event.target.value); if (file) setAttachedFiles(items => [...items, file]); event.target.value = '' }}><option value="">Attach a saved project file…</option>{projectFiles.filter(file => !attachedFiles.some(item => item.id === file.id)).map(file => <option key={file.id} value={file.id}>{file.filename}</option>)}</select>}</div><textarea value={input} onChange={e => setInput(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(e) } }} rows="1" placeholder="Ask about your project…" maxLength="4000"/><input ref={fileInputRef} type="file" multiple hidden onChange={uploadFiles}/><button type="button" className="mentor-attach-button" disabled={uploadingFiles || attachedFiles.length >= 5} onClick={() => fileInputRef.current?.click()} aria-label="Attach project files" title="Attach up to five project files">{uploadingFiles ? <span className="spinner"/> : <Paperclip size={17}/>}</button><button type="button" className={`mentor-voice-button ${voiceMode ? 'active' : ''} ${speaking ? 'speaking' : ''}`} disabled={!voiceSupported} onClick={toggleVoice} aria-label={speaking ? 'Stop mentor speech and ask a question' : voiceMode ? 'Stop voice chat' : 'Start voice chat'} title={!voiceSupported ? 'Speech recognition is not supported in this browser' : speaking ? 'Tap to stop the reply and start listening' : voiceMode ? 'Stop voice chat' : 'Start voice chat'}>{speaking ? <Mic size={17}/> : voiceMode ? <MicOff size={17}/> : <Mic size={17}/>}</button><button disabled={busy || !sessionId || (!input.trim() && !attachedFiles.length)} aria-label="Send message"><ArrowUp size={18}/></button><small>Enter to send · Shift + Enter for a new line{voiceSupported ? (speaking ? ' · Tap the mic to interrupt and ask' : ' · Voice chat available') : ' · Voice input is not supported in this browser'}{projectFiles.length > 0 ? ` · ${projectFiles.length} project file${projectFiles.length === 1 ? '' : 's'} available` : ''}</small></form>
+      {voiceMode && <div className="mentor-voice-status" role="status">{listening ? 'Listening… pause when you finish speaking.' : speaking ? 'Speaking the reply… tap the microphone to stop and ask something.' : busy ? 'Preparing your reply…' : 'Voice chat is on. You can speak when the microphone is ready.'} Deepgram processes your voice; your transcript and mentor reply appear in this chat.</div>}
+      <form className="chat-composer" onSubmit={send}><div className="mentor-attachment-row">{attachedFiles.map(file => <span className="mentor-attachment-chip" key={file.id}><FileText size={12}/>{file.filename}<button type="button" aria-label={`Remove ${file.filename}`} onClick={() => setAttachedFiles(items => items.filter(item => item.id !== file.id))}><X size={12}/></button></span>)}{projectFiles.some(file => !attachedFiles.some(item => item.id === file.id)) && <select className="mentor-file-select" value="" disabled={attachedFiles.length >= 5} onChange={event => { const file = projectFiles.find(item => item.id === event.target.value); if (file) setAttachedFiles(items => [...items, file]); event.target.value = '' }}><option value="">Attach a saved project file…</option>{projectFiles.filter(file => !attachedFiles.some(item => item.id === file.id)).map(file => <option key={file.id} value={file.id}>{file.filename}</option>)}</select>}</div><textarea value={input} onChange={e => setInput(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(e) } }} rows="1" placeholder="Ask about your project…" maxLength="4000"/><input ref={fileInputRef} type="file" multiple hidden onChange={uploadFiles}/><button type="button" className="mentor-attach-button" disabled={uploadingFiles || attachedFiles.length >= 5} onClick={() => fileInputRef.current?.click()} aria-label="Attach project files" title="Attach up to five project files">{uploadingFiles ? <span className="spinner"/> : <Paperclip size={17}/>}</button><button type="button" className={`mentor-voice-button ${voiceMode ? 'active' : ''} ${speaking ? 'speaking' : ''}`} disabled={!voiceSupported} onClick={toggleVoice} aria-label={speaking ? 'Stop mentor speech and ask a question' : voiceMode ? 'Stop voice chat' : 'Start voice chat'} title={!voiceSupported ? 'Microphone recording is not supported in this browser' : speaking ? 'Tap to stop the reply and start listening' : voiceMode ? 'Stop voice chat' : 'Start voice chat'}>{speaking ? <Mic size={17}/> : voiceMode ? <MicOff size={17}/> : <Mic size={17}/>}</button><button disabled={busy || !sessionId || (!input.trim() && !attachedFiles.length)} aria-label="Send message"><ArrowUp size={18}/></button><small>Enter to send · Shift + Enter for a new line{voiceSupported ? (speaking ? ' · Tap the mic to interrupt and ask' : ' · Deepgram voice chat available') : ' · Voice recording is not supported in this browser'}{projectFiles.length > 0 ? ` · ${projectFiles.length} project file${projectFiles.length === 1 ? '' : 's'} available` : ''}</small></form>
     </section>
   </div>
 }
