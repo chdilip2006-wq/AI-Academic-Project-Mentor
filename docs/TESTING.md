@@ -15,7 +15,7 @@ Coverage includes student-only registration, faculty request approval/rejection,
 
 ## Manual integration checks
 
-After configuring private environment variables and starting both services, follow [DEMO_GUIDE.md](DEMO_GUIDE.md). Calls to Groq, Deepgram, Atlas, and Cloudinary during manual integration are live external operations; use a development database and trigger each AI action only once as needed. Confirm `/api/health` before the workflow.
+After configuring private environment variables and starting both services, follow the manual acceptance flow in [the project report](PROJECT_REPORT.md#123-recommended-manual-acceptance-flow). Calls to Groq, Deepgram, Atlas, and Cloudinary during manual integration are live external operations; use a development database and trigger each AI action only once as needed. Confirm `/api/health` before the workflow.
 
 ## Limits
 

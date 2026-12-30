@@ -288,7 +288,7 @@ The backend tests use an isolated `mongomock` database and mocked AI-provider re
 
 ### 12.3 Recommended manual acceptance flow
 
-Use a development database and test accounts to create a student project, generate its plan, add a teammate, submit progress, complete a check-in, request and confirm a mentor action, generate and open a document, assign faculty, inspect faculty health and summary, and exercise mapped messaging from student and faculty accounts. Then test voice with the browser microphone and a valid Deepgram backend key. See [DEMO_GUIDE.md](DEMO_GUIDE.md) for the sequence.
+Use a development database and test accounts to create a student project, generate its plan, add a teammate, submit progress, complete a check-in, request and confirm a mentor action, generate and open a document, assign faculty, inspect faculty health and summary, and exercise mapped messaging from student and faculty accounts. Then test voice with the browser microphone and a valid Deepgram backend key.
 
 ## 13. Configuration and Deployment Considerations
 
@@ -344,5 +344,4 @@ The current repository has a broad implemented feature set, a passing mocked bac
 - [API Reference](API_REFERENCE.md)
 - [AI Workflow](AI_WORKFLOW.md)
 - [Testing Guide](TESTING.md)
-- [Demonstration Guide](DEMO_GUIDE.md)
 - [Project Health Rules](PROJECT_HEALTH.md)
