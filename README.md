@@ -2,6 +2,11 @@
 
 A React and Flask workspace for academic project planning, mentoring, milestones, progress reports, and generated project documents.
 
+## Reviewer quick links
+
+- **Source:** [Backend](backend/) · [Frontend](frontend/)
+- **Project materials:** [Report (PDF)](AI_Academic_Project_Mentor_Report.pdf) · [Presentation (PPTX)](AI_Academic_Project_Mentor_Presentation.pptx) · [Agile tracker (XLSX)](AI_Academic_Project_Mentor_Agile.xlsx)
+
 ## Architecture
 
 - Frontend: React, Vite, React Router
@@ -32,9 +37,9 @@ frontend/
 
 ## Technical documentation
 
-- [High-level architecture](docs/HIGH_LEVEL_ARCHITECTURE.md) and [low-level architecture](docs/LOW_LEVEL_ARCHITECTURE.md)
-- [Database schema](docs/DATABASE_SCHEMA.md), [API reference](docs/API_REFERENCE.md), and [AI workflow](docs/AI_WORKFLOW.md)
-- [Project report](docs/PROJECT_REPORT.md), [project health rules](docs/PROJECT_HEALTH.md), and [testing guide](docs/TESTING.md)
+- [High-level architecture](supporting-docs/HIGH_LEVEL_ARCHITECTURE.md) and [low-level architecture](supporting-docs/LOW_LEVEL_ARCHITECTURE.md)
+- [Database schema](supporting-docs/DATABASE_SCHEMA.md), [API reference](supporting-docs/API_REFERENCE.md), and [AI workflow](supporting-docs/AI_WORKFLOW.md)
+- [Project report](supporting-docs/PROJECT_REPORT.md), [project health rules](supporting-docs/PROJECT_HEALTH.md), and [testing guide](supporting-docs/TESTING.md)
 
 ## MongoDB Atlas and backend configuration
 
