@@ -32,9 +32,9 @@ frontend/
 
 ## Technical documentation
 
-- [High-level architecture](HIGH_LEVEL_ARCHITECTURE.md) and [low-level architecture](LOW_LEVEL_ARCHITECTURE.md)
-- [Database schema](DATABASE_SCHEMA.md), [API reference](API_REFERENCE.md), and [AI workflow](AI_WORKFLOW.md)
-- [Project report](PROJECT_REPORT.md), [project health rules](PROJECT_HEALTH.md), [testing guide](TESTING.md), and [demo guide](DEMO_GUIDE.md)
+- [High-level architecture](docs/HIGH_LEVEL_ARCHITECTURE.md) and [low-level architecture](docs/LOW_LEVEL_ARCHITECTURE.md)
+- [Database schema](docs/DATABASE_SCHEMA.md), [API reference](docs/API_REFERENCE.md), and [AI workflow](docs/AI_WORKFLOW.md)
+- [Project report](docs/PROJECT_REPORT.md), [project health rules](docs/PROJECT_HEALTH.md), and [testing guide](docs/TESTING.md)
 
 ## MongoDB Atlas and backend configuration
 
